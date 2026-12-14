@@ -30,9 +30,10 @@ every cut, which a bad gate schedule can undercut.
    program, its initial states are prepared instead;
 2. the stages, gate by gate, with noise after every operation:
    ``'full'``: ``DEPOLARIZE1`` / ``DEPOLARIZE2`` after one- and two-qubit gates,
-   ``X_ERROR`` after every reset and before every measurement; ``'Z'``: only
-   ``Z_ERROR`` after every gate and reset (Z faults); ``'X'``: only ``X_ERROR``
-   after every gate and reset and before every measurement (X faults);
+   ``DEPOLARIZE1`` on each idle live qubit at every scheduled tick, ``X_ERROR``
+   after every reset and before every measurement; ``'Z'``: only ``Z_ERROR``
+   after every gate and reset (Z faults); ``'X'``: only ``X_ERROR`` after every
+   gate and reset and before every measurement (X faults);
 3. noiseless ``MPP`` measuring the stabilizers of the code after the stages and
    one logical operator (X, Y or Z; with ``several_logicals``, each of them).
 
@@ -161,12 +162,32 @@ class CircuitDistance:
             loc = err.circuit_error_locations[0]
             at = loc.stack_frames[0].instruction_offset
             qubits = ' '.join(str(t.gate_target.value) for t in loc.instruction_targets.targets_in_range)
+            instruction = qc[at]
+            previous = qc[at - 1] if at else None
             after = qc[at + 1] if at + 1 < len(qc) else None
-            if qc[at].name == 'X_ERROR' and after is not None and after.name == 'M':
+            if instruction.name == 'X_ERROR' and after is not None and after.name == 'M':
                 operation = 'before M {} (flips its result)'.format(qubits)
-            else:                                       # every gate is followed by its own noise line
-                gate = qc[at - 1]
-                operation = 'after {} {}'.format(gate.name, ' '.join(str(t.value) for t in gate.targets_copy()))
+            elif instruction.name == 'DEPOLARIZE1' and previous is not None:
+                previous_targets = {
+                    str(t.value) for t in previous.targets_copy()
+                }
+                if previous.name in ('M', 'R') or not set(qubits.split()) & previous_targets:
+                    operation = 'idle on qubit {} after {} {}'.format(
+                        qubits, previous.name,
+                        ' '.join(str(t.value) for t in previous.targets_copy()),
+                    )
+                else:
+                    operation = 'after {} {}'.format(
+                        previous.name,
+                        ' '.join(str(t.value) for t in previous.targets_copy()),
+                    )
+            elif previous is not None:                  # gate noise follows its gate
+                operation = 'after {} {}'.format(
+                    previous.name,
+                    ' '.join(str(t.value) for t in previous.targets_copy()),
+                )
+            else:
+                operation = 'at {}'.format(instruction.name)
             stage = self.first + loc.tick_offset - 1
             out.append(Fault(stage, operation, ' '.join(str(p) for p in loc.flipped_pauli_product)))
         return out
@@ -180,7 +201,7 @@ class CircuitDistance:
 # -- the stages as Stim text ---------------------------------------------------------------
 
 def _qubits_of(g: Any) -> tuple[int, ...]:
-    if type(g).__name__ in ('CNOT', 'CZ'):
+    if type(g).__name__ in ('CNOT', 'CZ', 'SWAP'):
         return (g.control, g.target)
     return (g.target,)
 
@@ -239,11 +260,15 @@ def _fed_forward(s: int, g: Any) -> tuple[str, tuple[str, ...]]:
 
 def _stage_lines(program: QProgram, first: int, last: int, kind: str, p: float,
                  keep: tuple[str, ...] = ()) -> list[tuple[int, Any]]:
-    """(stage, line) for stages first..last with noise; measurements and fed-forward Paulis as tuples.
+    """(stage, line) for stages first..last with gate, idle and readout noise.
 
     ``keep=('T',)`` writes ``T`` / ``T_DAG`` gates (without noise) instead of refusing them; such a circuit is
     only read back by zxqec, never given to Stim.
     """
+    from pyzx.spacetime import used_qubits
+    from pyzx.spacetime.scheduling import gate_duration
+    from .program import _ConditionalRotation, _gadget_form
+
     out: list[Any] = []
     where: list[int] = []
 
@@ -253,36 +278,178 @@ def _stage_lines(program: QProgram, first: int, last: int, kind: str, p: float,
         else:
             out.append('{}_ERROR({}) {}'.format(kind, p, q))
 
+    def live_at_cut() -> set[int]:
+        live = set(range(program.qubits))
+        if program._prepare_when_used:
+            live -= set(program._initial_states)
+        for stage in program.stages[:first]:
+            if stage.kind != 'circuit':
+                continue
+            for q in range(program.qubits):
+                if (program._prepare_when_used and q in program._initial_states
+                        and program._first_use(q) == stage.index):
+                    live.add(q)
+            for gate in stage.circuit.gates:
+                name = type(gate).__name__
+                if name == 'Reset':
+                    live.add(gate.target)
+                elif name in ('Measurement', 'PostSelect'):
+                    live.discard(gate.target)
+        return live
+
+    program.graph()
+    live = live_at_cut()
     for s in range(first, last + 1):
-        for g in program.stage_circuit(s).gates:
+        stage = program.stages[s]
+        if stage.kind == 'permutation':
+            ticks = 0 if stage.ticks is None else stage.ticks[1] - stage.ticks[0] + 1
+            for _ in range(ticks):
+                for q in sorted(live):
+                    noise1(q)
             where.extend([s] * (len(out) - len(where)))
-            name = type(g).__name__
-            if name in ('HAD', 'NOT', 'Z') or (name == 'S'):
-                op = {'HAD': 'H', 'NOT': 'X', 'Z': 'Z'}.get(name) or ('S_DAG' if g.adjoint else 'S')
-                out.append('{} {}'.format(op, g.target))
-                noise1(g.target)
-            elif name in ('CNOT', 'CZ'):
-                out.append('{} {} {}'.format('CX' if name == 'CNOT' else 'CZ', g.control, g.target))
-                if kind == 'full':
-                    out.append('DEPOLARIZE2({}) {} {}'.format(p, g.control, g.target))
+            continue
+
+        gates = list(program.stage_circuit(s).gates)
+        for q in range(program.qubits):
+            if (program._prepare_when_used and q in program._initial_states
+                    and program._first_use(q) == s):
+                live.add(q)
+
+        durations = dict(program.gate_durations)
+        durations[_ConditionalRotation] = durations.get(
+            _ConditionalRotation, durations.get('ConditionalGate', 0)
+        )
+        scheduled: list[tuple[int, int, int, Any]] = []
+        tick = 0
+        index = 0
+        while index < len(gates):
+            end_index = index + 1
+            layer = getattr(gates[index], 'layer', None)
+            if layer is not None:
+                while (end_index < len(gates)
+                       and getattr(gates[end_index], 'layer', None) == layer):
+                    end_index += 1
+            members = list(enumerate(gates[index:end_index], start=index))
+            member_qubits = [
+                q for _, gate in members for q in used_qubits(gate)
+            ]
+            if len(member_qubits) != len(set(member_qubits)):
+                members = [(index, gates[index])]
+                end_index = index + 1
+            durations_in_tick = []
+            for member_index, gate in members:
+                duration = (3 if type(gate).__name__ == 'SWAP' else
+                            max(gate_duration(_gadget_form(gate), durations), 1))
+                durations_in_tick.append(duration)
+                scheduled.append((
+                    member_index, tick, tick + duration, gate
+                ))
+            tick += max(durations_in_tick)
+            index = end_index
+        stage_duration = max((end for _, _, end, _ in scheduled), default=0)
+
+        for tick in range(stage_duration):
+            active = {
+                q
+                for _, start, end, gate in scheduled
+                if start <= tick < end
+                for q in used_qubits(gate)
+            }
+            started = [
+                (index, gate) for index, start, _, gate in scheduled
+                if start == tick
+            ]
+            completed = [
+                (index, gate) for index, _, end, gate in scheduled
+                if end - 1 == tick
+            ]
+            for _, gate in started:
+                name = type(gate).__name__
+                if name == 'Reset':
+                    out.append('R {}'.format(gate.target))
+                elif name in ('Measurement', 'PostSelect'):
+                    continue
+                elif name in ('HAD', 'NOT', 'Z', 'S'):
+                    op = {'HAD': 'H', 'NOT': 'X', 'Z': 'Z'}.get(name)
+                    if op is None:
+                        op = 'S_DAG' if gate.adjoint else 'S'
+                    out.append('{} {}'.format(op, gate.target))
+                elif name == 'SWAP':
+                    out.append('CX {} {}'.format(gate.control, gate.target))
+                elif name in ('CNOT', 'CZ'):
+                    out.append('{} {} {}'.format(
+                        'CX' if name == 'CNOT' else 'CZ',
+                        gate.control, gate.target,
+                    ))
+                elif name in ('ParityControlled', 'ConditionalGate'):
+                    pauli, bits = _fed_forward(s, gate)
+                    out.append(('FF', pauli, gate.target, bits))
+                elif name in keep:
+                    out.append('{} {}'.format(
+                        'T_DAG' if gate.adjoint else 'T', gate.target
+                    ))
                 else:
-                    noise1(g.control)
-                    noise1(g.target)
-            elif name == 'Reset':
-                out.append('R {}'.format(g.target))
-                noise1(g.target, flips=True)
-            elif name == 'Measurement':
-                if kind in ('full', 'X'):
-                    out.append('X_ERROR({}) {}'.format(p, g.target))
-                out.append(('M', g.target, _result_name(g)))
-            elif name in ('ParityControlled', 'ConditionalGate'):
-                pauli, bits = _fed_forward(s, g)
-                out.append(('FF', pauli, g.target, bits))
-            elif name in keep:
-                out.append('{} {}'.format('T_DAG' if g.adjoint else 'T', g.target))
-            else:
-                raise NotCliffordError("stage {}: {} is not a Clifford gate this function supports".format(s, g))
-        where.extend([s] * (len(out) - len(where)))
+                    raise NotCliffordError(
+                        "stage {}: {} is not a Clifford gate this function supports"
+                        .format(s, gate)
+                    )
+
+            two_qubit = set()
+            measured = set()
+            reset = set()
+            for _, gate in completed:
+                name = type(gate).__name__
+                if name in ('CNOT', 'CZ'):
+                    two_qubit.update((gate.control, gate.target))
+                    if kind == 'full':
+                        out.append('DEPOLARIZE2({}) {} {}'.format(
+                            p, gate.control, gate.target
+                        ))
+                    else:
+                        noise1(gate.control)
+                        noise1(gate.target)
+                elif name == 'Reset':
+                    reset.add(gate.target)
+                    noise1(gate.target, flips=True)
+                    live.add(gate.target)
+                elif name == 'Measurement':
+                    measured.add(gate.target)
+                    if kind in ('full', 'X'):
+                        noise1(gate.target, flips=True)
+                    out.append(('M', gate.target, _result_name(gate)))
+                    live.discard(gate.target)
+                elif name == 'PostSelect':
+                    raise NotCliffordError(
+                        "stage {}: post-selection is outside the distance interval"
+                        .format(s)
+                    )
+                elif name in ('HAD', 'NOT', 'Z', 'S', 'ParityControlled',
+                              'ConditionalGate'):
+                    noise1(gate.target)
+                elif name in keep:
+                    pass
+
+            for _, start, end, gate in scheduled:
+                if type(gate).__name__ != 'SWAP' or not start <= tick < end:
+                    continue
+                if tick == start + 1:
+                    out.append('CX {} {}'.format(gate.target, gate.control))
+                elif tick == start + 2:
+                    out.append('CX {} {}'.format(gate.control, gate.target))
+                two_qubit.update((gate.control, gate.target))
+                if kind == 'full':
+                    out.append('DEPOLARIZE2({}) {} {}'.format(
+                        p, gate.control, gate.target
+                    ))
+                else:
+                    noise1(gate.control)
+                    noise1(gate.target)
+
+            for q in sorted((live | active) - two_qubit - reset - measured):
+                if q not in active:
+                    noise1(q)
+
+            where.extend([s] * (len(out) - len(where)))
     return list(zip(where, out))
 
 
