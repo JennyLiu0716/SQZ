@@ -108,13 +108,12 @@ def _two_qubit_program(gates):
 
 
 def test_several_logical_qubits_each_get_their_observables():
-    # a Steane block (input on qubit 3) next to a bare qubit 7: transversal X on the block has circuit distance 3,
-    # but one gate on the bare qubit lets a single fault flip its logical
+    # A bare logical is exposed to idle faults even when no gate acts on it.
     from pyzx.circuit import Circuit
     from pyzx.circuit.gates import NOT
 
     from .programs import steane_encoder
-    for bare_gate, expected in ((False, 3), (True, 1)):
+    for bare_gate, expected in ((False, 1), (True, 1)):
         p = QProgram(8, initial_states={q: '0' for q in range(7) if q != 3})
         c = Circuit(8)
         for g in steane_encoder(list(range(7))):
@@ -183,7 +182,8 @@ def test_an_openqasm_pauli_correction_is_fed_forward_as_a_parity_controlled_one(
         a, b = circuit_distance(qasm, 1, 2, kind), circuit_distance(parity, 1, 2, kind)
         assert a.distance == b.distance == expected and a.by_logical == b.by_logical
         assert a.circuits == b.circuits
-    assert 'M 4\nCX rec[-2] 0\nCX rec[-1] 2\n' in a.circuits[('Z', 'Z')]
+    lines = a.circuits[('Z', 'Z')].splitlines()
+    assert lines.index('M 4') < lines.index('CX rec[-2] 0') < lines.index('CX rec[-1] 2')
 
 
 def test_one_fault_that_no_detector_sees_gives_z_distance_1():
