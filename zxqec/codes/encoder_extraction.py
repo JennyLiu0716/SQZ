@@ -232,14 +232,18 @@ def encoder_dagger_decoder_circuit(
 
     x_generators = [p for p in generators if any(p.x)]
     z_generators = [p for p in generators if any(p.z)]
+    # Each correction also commutes with the logical operators (rows with sign
+    # 0). Without these rows it is fixed only up to a logical Pauli, and the
+    # circuit differs from the adjoint of `extract_css_encoder` by one that
+    # depends on the signs.
     x_correction = _linear_solution(
-        as_matrix([p.z for p in z_generators], n),
-        [p.sign for p in z_generators],
+        as_matrix([p.z for p in (*z_generators, *code.logical_z)], n),
+        [*(p.sign for p in z_generators), *([0] * k)],
         n,
     )
     z_correction = _linear_solution(
-        as_matrix([p.x for p in x_generators], n),
-        [p.sign for p in x_generators],
+        as_matrix([p.x for p in (*x_generators, *code.logical_x)], n),
+        [*(p.sign for p in x_generators), *([0] * k)],
         n,
     )
 

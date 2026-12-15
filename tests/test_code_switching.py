@@ -17,20 +17,26 @@ GAUGE = [[2, 6, 10, 14], [4, 6, 12, 14], [5, 6, 13, 14]]
 FIX = [[3, 4, 5, 6], [1, 2, 5, 6], [0, 2, 4, 6]]
 
 
-def _switch(checked=True, fix=True):
-    p = QProgram(22, bits=7, initial_states={**{q: '0' for q in range(22) if q != 2}, 18: '+', 19: '+', 20: '+', 21: '+'})
+def _switch(checked=True, fix=True, flags=False):
+    """With ``flags``, gauge measurement k has a flag qubit 22 + k (result c[7 + k]) around its middle two CNOTs."""
+    n, bits = (25, 10) if flags else (22, 7)
+    p = QProgram(n, bits=bits, initial_states={q: '+' if q >= 18 else '0' for q in range(n) if q != 2})
     stages = [('Steane code', list(STEANE)), ('cube state', list(CUBE))]
     if checked:
         for k, face in enumerate(CHECKED_FACES):
             stages[1][1].extend([CNOT(18 + k, q) for q in face] + [HAD(18 + k), Measurement(18 + k, 3 + k)])
     gauge = []
     for k, op in enumerate(GAUGE):
-        gauge += [CNOT(q, 15 + k) for q in op] + [Measurement(15 + k, k)]
+        reads = [CNOT(q, 15 + k) for q in op]
+        if flags:
+            reads = reads[:1] + [CNOT(22 + k, 15 + k)] + reads[1:3] + [CNOT(22 + k, 15 + k)] + reads[3:]
+            reads += [HAD(22 + k), Measurement(22 + k, 7 + k)]
+        gauge += reads + [Measurement(15 + k, k)]
     stages.append(('measure the gauge operators', gauge))
     stages.append(('gauge fixing', [ParityControlled('X', q, ['c[%d]' % k]) for k, face in enumerate(FIX) for q in face]
                    if fix else []))
     for name, gates in stages:
-        c = Circuit(22, bit_amount=7)
+        c = Circuit(n, bit_amount=bits)
         for g in gates:
             c.add_gate(g)
         p.add_circuit(c, name=name)
@@ -78,10 +84,25 @@ def test_a_block_that_keeps_its_code_is_not_a_code_switch():
     assert not s.ok and s.blocks[1].checks[0][0] is False
 
 
-def test_circuit_distance_needs_the_cube_state_checked():
+def test_flags_do_not_change_the_switch():
+    p = _switch(flags=True)
+    after = p.code_at(3).restricted(list(range(15)))
+    assert after.same_code_as(_reed_muller()) and all(str(s.sign) == '0' for s in after.stabilizers)
+    level = p.group_stages([(0, 0, 'Steane code', 'encoder'), (1, 1, 'cube state', 'state preparation'),
+                            (2, 3, 'switch', 'code switching')])
+    s = p.summary(level)
+    assert s.ok and s.blocks[2].action.verdict() == 'deterministic: every run implements I'
+    assert {str(d) for d in s.blocks[2].action.detectors} == {'c[7]', 'c[8]', 'c[9]'}      # every flag must read 0
+
+
+def test_circuit_distance_is_3_with_the_cube_state_checked_and_flags():
+    # without flags, one fault in a gauge measurement reaches data qubits 13 and 14, and a Z on data qubit 0 completes
+    # the logical Z0 Z13 Z14; with flags but no check, one fault in preparing the cube state does the same
     pytest.importorskip('stim')
     pytest.importorskip('codedistance')
     from zxqec.qprogram import circuit_distance
-    assert circuit_distance(_switch(checked=False), 1, 3).distance == 2
-    for kind, d in (('full', 3), ('Z', 3), ('X', 5)):
-        assert circuit_distance(_switch(), 1, 3, kind=kind).distance == d
+    for checked, flags, distances in ((False, False, (2, 2, 3)), (True, False, (2, 2, 3)),
+                                      (False, True, (2, 2, 3)), (True, True, (3, 3, 3))):
+        p = _switch(checked, flags=flags)
+        for kind, d in zip(('full', 'Z', 'X'), distances):
+            assert circuit_distance(p, 1, 3, kind=kind).distance == d

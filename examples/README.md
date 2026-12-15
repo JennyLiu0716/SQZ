@@ -137,8 +137,8 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   [[15,1,3]] Reed-Muller code by gauge fixing. Eight new qubits in the cube state, three weight-4 Z gauge
   operators measured, and X on a face of the triangle for each outcome 1. The tool finds the two codes (drawn by
   their shapes with `check_diagram`: a triangle and a cube, then a tetrahedron), the identity in every run, and
-  circuit distance 2 when the cube state is prepared without checks (one fault in preparing it, one in a gauge
-  measurement), 3 once four of its faces are measured first.
+  circuit distance 2 as written (one fault in a gauge measurement reaches two data qubits; a second one on a waiting
+  data qubit completes a logical Z), and 3 with the cube state checked and a flag qubit in each gauge measurement.
 - [GateTeleportation.ipynb](GateTeleportation.ipynb) — a logical CX between the two logical qubits of one block
   of the 2×2 toric code [[8,2,2]], by gate teleportation through a second block (L. Yeh's thesis, Eq. (6.42)):
   teleport c into the ancilla, swap c and t there (a reordering of the qubits, `add_permutation`), a
