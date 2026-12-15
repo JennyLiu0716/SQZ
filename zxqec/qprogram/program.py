@@ -470,6 +470,30 @@ class QProgram:
         from .summary import summarize
         return summarize(self, level)
 
+    def block_supports(self, level: int, index: int) -> Any:
+        """The input and output supports of a block (the paper's Proposition 3.1), on the program's qubits.
+
+        Returns a :class:`~zxqec.qprogram.borders.BlockSupports`: the code the block
+        keeps (its input support) and what it can give out (its output support),
+        read by :func:`~zxqec.codes.clifford_supports` (through the Clifford part
+        for a block with non-Clifford phases).
+        """
+        from .borders import block_supports
+        return block_supports(self, level, index)
+
+    def check_borders(self, level: int) -> Any:
+        """Do the blocks of ``level`` fit together? One verdict per border between two blocks.
+
+        At each border the code the qubits arrive in (the output support of the
+        program up to there) is compared with the code the next block keeps (its
+        input support): ``same``, ``inside``, ``compatible`` (soft borders), or
+        ``noncommuting``, ``never`` (hard), with the parities of outcomes that must
+        be 0 there. Returns a :class:`~zxqec.qprogram.borders.BorderReport`; ``print``
+        it for the table. See :mod:`~zxqec.qprogram.borders`.
+        """
+        from .borders import check_borders
+        return check_borders(self, level)
+
     def _block_qubits(self, block: Block) -> set[int]:
         out: set[int] = set()
         for s in block.stages:

@@ -18,7 +18,11 @@ Both views are matplotlib figures (matplotlib is imported lazily):
 
 * :func:`draw_program` -- the master graph of a :class:`~zxqec.qprogram.QProgram`
   drawn with PyZX's 2D renderer, with the horizontal axis being *time* instead
-  of PyZX's row index, and the blocks of a level shaded;
+  of PyZX's row index, and the blocks of a level shaded (with ``borders``, a gradient
+  between blocks whose codes fit and a dark line where they do not);
+* :func:`draw_block_boxes` -- every block of a level as a box with its normal form
+  inside (a block with non-Clifford phases as its Clifford part with lollipops), the
+  boxes joined by the program's wires, with the same borders;
 * :func:`draw_program_3d` / :func:`draw_graph_3d` -- the 2+1D view: every
   spider at ``(x, y, t)`` where ``(x, y)`` is the position of its physical
   qubit in a :class:`~zxqec.spacetime.Topology` and ``t`` its timestep, ZX
@@ -182,7 +186,7 @@ def draw_program(program: 'QProgram', level: int | None = None, *,
                  classical: bool = False, positions: Any = None, even_rows: bool = False,
                  labels_above: bool = False, blocks: Sequence[int] | None = None,
                  label_size: float | None = None, label_side: str = 'below', time_scale: float = 1.0,
-                 **kwargs: Any) -> Any:
+                 borders: Any = None, **kwargs: Any) -> Any:
     """Draw the master graph of ``program`` in 2D with matplotlib; returns the figure.
 
     With ``time_axis`` (default) spiders are placed at their timestep along the
@@ -206,7 +210,15 @@ def draw_program(program: 'QProgram', level: int | None = None, *,
     ``label_side='right'`` sits just right of it (for spiders one row apart). With
     ``time_axis``, ``time_scale`` draws time that many times as wide (``2.0``: spiders that
     share a wire and a tick, 0.3-0.45 of a tick apart, no longer touch), the shading of the
-    blocks included; ``positions`` are then in the stretched coordinates. Remaining
+    blocks included; ``positions`` are then in the stretched coordinates. With ``level``,
+    ``borders='codes'`` also shows whether the blocks fit, as
+    :meth:`~zxqec.qprogram.QProgram.check_borders` finds (or pass its
+    :class:`~zxqec.qprogram.BorderReport`, to check once and draw several times): the
+    shading of two blocks runs into each other where the code the qubits arrive in fits
+    the next block (a soft border), and a dark line separates them where it does not (a
+    hard border, ``noncommuting`` or ``never``, written beside it). A soft border marked
+    ``*`` is not exact: a side has non-Clifford phases, so it only means that no clash
+    was found; a dashed grey line is a border that could not be checked. Remaining
     keyword arguments go to :func:`pyzx.draw_matplotlib` (e.g. ``figsize``, ``labels``).
     """
     from pyzx.drawing import draw_matplotlib
@@ -243,6 +255,8 @@ def draw_program(program: 'QProgram', level: int | None = None, *,
         _set_labels(ax, label_size, label_side)
     if blocks is not None and level is None:
         raise ValueError("draw_program: blocks needs a level")
+    if borders is not None and level is None:
+        raise ValueError("draw_program: borders needs a level")
     if level is not None:
         colors = block_colors(program.levels.level_size(level))
         ymin, ymax = ax.get_ylim()
@@ -251,11 +265,17 @@ def draw_program(program: 'QProgram', level: int | None = None, *,
             ax.set_ylim(ymin, ymax)
         placed = []                                # (x, label, colour) of each block's label
         shown: list[tuple[float, float]] = []      # the spans of the blocks drawn, with blocks
-        for i, ((label, ranges), color) in enumerate(zip(_block_tick_ranges(program, level), colors)):
-            for lo, hi in ranges:
-                x0, x1 = ((lo - 0.5) * scale, (hi + 0.5) * scale) if time_axis else \
-                    _row_span(h if even_rows else g, program, lo, hi)
-                ax.axvspan(x0, x1, facecolor=color, alpha=alpha, zorder=-1)
+        tick_ranges = _block_tick_ranges(program, level)
+        spans = [[((lo - 0.5) * scale, (hi + 0.5) * scale) if time_axis else
+                  _row_span(h if even_rows else g, program, lo, hi) for lo, hi in ranges]
+                 for _label, ranges in tick_ranges]
+        fill = [list(s) for s in spans]            # what is shaded in one colour; a soft border takes a strip off
+        marks = [] if borders is None else _border_marks(program, level, borders, spans, fill, blocks,
+                                                         0.5 * scale if time_axis else 0.5)
+        for i, ((label, ranges), color) in enumerate(zip(tick_ranges, colors)):
+            for (x0, x1), (f0, f1) in zip(spans[i], fill[i]):
+                if (f0, f1) == (x0, x1) or f1 > f0:      # a span the borders did not take whole: drawn as before
+                    ax.axvspan(f0, f1, facecolor=color, alpha=alpha, zorder=-1)
                 if blocks is not None and i in blocks:
                     shown.append((x0, x1))
             if ranges and (blocks is None or i in blocks):
@@ -271,6 +291,8 @@ def draw_program(program: 'QProgram', level: int | None = None, *,
             for t in ax.texts:                     # labels are not clipped by the axes: hide those outside
                 if not left - 0.25 <= t.get_position()[0] <= right + 0.25:
                     t.set_visible(False)
+        if marks:
+            _draw_border_marks(ax, marks, colors, alpha)
         if labels_above:
             _stagger_labels(fig, ax, placed, ymin, ymax)
         else:
@@ -278,6 +300,215 @@ def draw_program(program: 'QProgram', level: int | None = None, *,
                 ax.text(x, ymax - 0.15, label, fontsize=7, color=color, va='top')
     return _finish(fig)
 
+
+def _border_marks(program: 'QProgram', level: int, borders: Any, spans: list[list[tuple[float, float]]],
+                  fill: list[list[tuple[float, float]]], blocks: Sequence[int] | None,
+                  width: float) -> list[tuple[Any, float, float]]:
+    """For :func:`draw_program` with ``borders``: each border to draw, as ``(border, x0, x1)``, the strip
+    between the two blocks (a line where ``x0 == x1``). A soft border takes its strip off the shading of the
+    two blocks in ``fill``, so that the gradient drawn there is not laid over it."""
+    from ..qprogram.borders import BorderReport
+
+    if isinstance(borders, str):
+        if borders != 'codes':
+            raise ValueError("draw_program: borders is 'codes' or a BorderReport, not {!r}".format(borders))
+        report = program.check_borders(level)
+    elif isinstance(borders, BorderReport):
+        report = borders
+        if report.level != level or len(report.blocks) != len(spans):
+            raise ValueError("draw_program: the BorderReport is for level {}, not level {}".format(report.level, level))
+    else:
+        raise ValueError("draw_program: borders is 'codes' or a BorderReport, not {!r}".format(borders))
+    marks = []
+    for b in report.borders:
+        if not spans[b.left] or not spans[b.right]:
+            continue                                   # a block with no ticks: nothing to draw it against
+        if blocks is not None and (b.left not in blocks or b.right not in blocks):
+            continue
+        il = max(range(len(spans[b.left])), key=lambda k: spans[b.left][k][1])     # where the left block ends
+        ir = min(range(len(spans[b.right])), key=lambda k: spans[b.right][k][0])   # where the right one starts
+        xl, xr = spans[b.left][il][1], spans[b.right][ir][0]
+        if not b.soft:
+            marks.append((b, (xl + xr) / 2, (xl + xr) / 2))
+            continue
+        (l0, l1), (r0, r1) = fill[b.left][il], fill[b.right][ir]
+        # at most half of each span, measured whole: a one-tick block between two soft borders is shared out
+        # evenly between them, not narrowed by the trim of the first
+        w = min(width, (xl - spans[b.left][il][0]) / 2, (spans[b.right][ir][1] - xr) / 2)
+        x0, x1 = min(xl, xr) - w, max(xl, xr) + w
+        fill[b.left][il] = (l0, min(l1, x0))
+        fill[b.right][ir] = (max(r0, x1), r1)
+        marks.append((b, x0, x1))
+    return marks
+
+
+def _draw_border_marks(ax: Any, marks: list[tuple[Any, float, float]], colors: list[str], alpha: float,
+                       height: tuple[float, float] | None = None) -> None:
+    """Draw the borders of :func:`_border_marks`: a gradient from one block's colour to the next over a soft
+    border, a dark line at a hard one with its verdict beside it, a dashed grey line where it is not known.
+    They cover the axes' height, as ``axvspan`` does, or ``height = (bottom, top)`` in data coordinates."""
+    from matplotlib.colors import to_rgb
+
+    if height is None:
+        transform, (y0, y1), up = ax.get_xaxis_transform(), (0.0, 1.0), 0.01
+    else:
+        transform, (y0, y1), up = ax.transData, height, 0.1
+    auto, limits = ax.get_autoscale_on(), ax.dataLim.frozen()
+    ax.set_autoscale_on(False)                 # imshow would set the axes to its own extent otherwise
+    for b, x0, x1 in marks:
+        if b.soft:
+            # the colours as the shading shows them on the figure's background, drawn opaque and a hair wider
+            # than the strip: a see-through image next to see-through shading leaves seams in a PDF viewer
+            t = np.linspace(0, 1, 64)[:, None]
+            rgb = (1 - t) * np.array(to_rgb(colors[b.left])) + t * np.array(to_rgb(colors[b.right]))
+            image = ((1 - alpha) * np.array(to_rgb(ax.figure.get_facecolor())) + alpha * rgb)[None, :, :]
+            hair = 0.08 * (x1 - x0) if x1 > x0 else 0.0
+            ax.imshow(image, extent=(x0 - hair, x1 + hair, y0, y1), aspect=ax.get_aspect(),
+                      interpolation='bilinear', transform=transform, zorder=-1)
+            if not b.exact:
+                ax.text((x0 + x1) / 2, y0, '*', ha='center', va='top', fontsize=10, color='#555555',
+                        transform=transform)
+        else:
+            dark = b.hard
+            ax.plot([x0, x0], [y0, y1], color='#333333' if dark else '#999999', linewidth=2 if dark else 1.2,
+                    linestyle='-' if dark else '--', transform=transform, zorder=-0.5)
+            if dark:
+                ax.text(x0, y0, b.verdict + ' ', ha='center', va='top', fontsize=7, color='#333333',
+                        rotation=90, transform=transform)
+    ax.dataLim.set(limits)                     # the strips are drawn over the diagram; they do not widen it
+    ax.set_autoscale_on(auto)
+
+
+
+_BOX = 'box_block'                        # vertex data: which block of draw_block_boxes a vertex belongs to
+_LOLLIPOP = 'box_lollipop'                # vertex data: the phase effect drawn outside a non-Clifford block's box
+
+
+def block_normal_form(program: 'QProgram', level: int, index: int) -> tuple[BaseGraph, str]:
+    """The diagram :func:`draw_block_boxes` draws in the box of block ``index`` of ``level``, laid out by
+    :func:`~zxqec.gpf.layout_gpf`, and what it is.
+
+    A Clifford block is its normal form (:func:`~zxqec.gpf.reduce_gpf`), what is
+    ``'normal form'``. A block with non-Clifford phases is its Clifford part ``U``
+    (:func:`~zxqec.codes.clifford_plus_phases`) with each phase effect plugged onto
+    its extra output: a one-legged spider, the *lollipop*, whose vertex data
+    ``box_lollipop`` is its number ``j`` (from 1), ``'U plus lollipops'``. A block that
+    is the zero map, or whose non-Clifford phases hold outcomes, is drawn as it is
+    in the program (``'zero map'``) or as its normal form (``'normal form'``, leaves
+    with outcomes left in). The wire ends keep the program's qubit labels.
+    """
+    from ..codes.tableau import _is_clifford_angle, clifford_plus_phases
+    from ..gpf import is_leaf, layout_gpf, reduce_gpf
+
+    g = program.block_graph(level, index, classical=False)
+    res = reduce_gpf(g.copy())
+    if res.is_zero:
+        h = _time_layout(g)
+        first = min((h.row(v) for v in h.vertices()), default=0)
+        for v in h.vertices():
+            h.set_row(v, h.row(v) - first)
+        return h, 'zero map'
+    h = res.to_graph()                              # with the Hadamards on its wire ends
+    if all(_is_clifford_angle(h.phase(v)) for v in h.vertices() if is_leaf(h, v)):
+        layout_gpf(h)
+        return h, 'normal form'
+    try:
+        cp = clifford_plus_phases(g)
+    except NotImplementedError:                     # an outcome in a non-Clifford angle
+        layout_gpf(h)
+        return h, 'normal form'
+    u = cp.clifford.copy()
+    layout_gpf(u)
+    outs = list(u.outputs())
+    for j, (b, (a, kind)) in enumerate(zip(outs[cp.k_out:], cp.phases)):
+        u.set_type(b, VertexType.Z if kind == 'Z' else VertexType.X)
+        u.set_phase(b, a)
+        u.set_vdata(b, _LOLLIPOP, j + 1)
+    u.set_outputs(tuple(outs[:cp.k_out]))
+    return u, 'U plus lollipops'
+
+
+def draw_block_boxes(program: 'QProgram', level: int, *, blocks: Sequence[int] | None = None,
+                     borders: Any = 'codes', phases: str = 'constant', alpha: float = 0.15, gap: float = 1.5,
+                     label_size: float | None = None, figsize: tuple[float, float] | None = None,
+                     **kwargs: Any) -> Any:
+    """Every block of ``level`` as a box with its normal form inside, the boxes joined by the program's wires.
+
+    Each box holds :func:`block_normal_form`: the Z-spiders on the inputs on its
+    left, the X-spiders on the outputs on its right (:func:`~zxqec.gpf.layout_gpf`).
+    A block with non-Clifford phases is its Clifford part ``U`` in the box, with a
+    lollipop just outside it on each extra wire: ``alpha_j`` for a Z phase effect,
+    ``beta_j`` for an X one, with its angle below (Figure 13 of the paper). A wire
+    leaving one box enters the next where it carries the same qubit of the
+    program. The boxes are shaded in the colours of :func:`draw_program`, and the
+    space between two boxes shows their border as there: with ``borders='codes'``
+    (or a :class:`~zxqec.qprogram.BorderReport` of ``level``) a gradient where the
+    code fits, marked ``*`` when that is not exact, a dark line with the verdict
+    where it does not, a dashed grey line where it could not be checked;
+    ``borders=None`` leaves the space blank. ``blocks`` draws only the blocks with
+    these indices, in order. ``phases`` is as in :func:`draw_graph` (by default the
+    phases with outcomes are left out: they would cover the boxes); ``gap`` is the
+    room between boxes, in PyZX's rows. Other keyword arguments go to
+    ``draw_matplotlib``. Returns the figure.
+    """
+    from matplotlib.patches import Rectangle
+
+    n = program.levels.level_size(level)
+    indices = list(range(n)) if blocks is None else list(blocks)
+    if not indices or any(not 0 <= i < n for i in indices):
+        raise ValueError("draw_block_boxes: level {} has {} blocks, not {}".format(level, n, indices))
+    forms = [block_normal_form(program, level, i) for i in indices]
+    parts = []
+    for i, (h, _what) in zip(indices, forms):
+        h = h.copy()                         # the copy keeps vertex data: the qubit labels and the lollipops
+        for v in h.vertices():
+            h.set_vdata(v, _BOX, i)
+        parts.append(h)
+    glued = _glued(parts, program)
+    for v in glued.vertices():               # room between the boxes
+        glued.set_row(v, glued.row(v) + indices.index(glued.vdata(v, _BOX)) * gap)
+    inner = {i: [v for v in glued.vertices() if glued.vdata(v, _BOX) == i
+                 and glued.type(v) != VertexType.BOUNDARY and glued.vdata(v, _LOLLIPOP) is None] for i in indices}
+    qs = [glued.qubit(v) for v in glued.vertices()]
+    rows = [glued.row(v) for v in glued.vertices()]
+    if figsize is None:
+        figsize = (max(4.0, 0.45 * (max(rows) - min(rows) + 2)), max(2.0, 0.45 * (max(qs) - min(qs) + 1) + 0.8))
+    fig = draw_graph(glued, time_axis=False, show_time=False, phases=phases, label_size=label_size,
+                     figsize=figsize, **kwargs)
+    ax = fig.axes[0]
+    colors = block_colors(n)
+    top, bottom = -min(qs) + 0.5, -max(qs) - 0.5
+    edges = {}
+    for i, (_h, what) in zip(indices, forms):
+        xs = [glued.row(v) for v in inner[i]] or [glued.row(v) for v in glued.vertices() if glued.vdata(v, _BOX) == i]
+        x0, x1 = min(xs) - 0.45, max(xs) + 0.45
+        edges[i] = (x0, x1)
+        ax.add_patch(Rectangle((x0, bottom), x1 - x0, top - bottom, facecolor=colors[i], alpha=alpha,
+                               edgecolor='none', zorder=-1))
+        ax.add_patch(Rectangle((x0, bottom), x1 - x0, top - bottom, facecolor='none', edgecolor=colors[i],
+                               linewidth=1.2, zorder=-0.8))
+        label = str(program.levels.blocks(level)[i]) + ('' if what != 'zero map' else ' (zero map)')
+        ax.text(x0 + 0.1, top + 0.1, label, fontsize=7, color=colors[i], va='bottom')
+    for v in glued.vertices():
+        j = glued.vdata(v, _LOLLIPOP)
+        if j is not None:
+            name = r'$\alpha_{{{}}}$' if glued.type(v) == VertexType.Z else r'$\beta_{{{}}}$'
+            ax.text(glued.row(v) + 0.22, -glued.qubit(v), name.format(j), ha='left', va='center',
+                    fontsize=label_size if label_size is not None else 10)
+    if borders is not None:
+        spans = [[edges[i]] if i in edges else [] for i in range(n)]
+        fill = [list(s) for s in spans]
+        marks = []
+        for b, _x0, _x1 in _border_marks(program, level, borders, spans, fill, indices, 0.0):
+            if b.right != b.left + 1:
+                continue
+            xl, xr = edges[b.left][1], edges[b.right][0]
+            marks.append((b, xl, xr) if b.soft else (b, (xl + xr) / 2, (xl + xr) / 2))
+        _draw_border_marks(ax, marks, colors, alpha, (bottom, top))
+    left = min(x0 for x0, _x1 in edges.values())
+    ax.update_datalim([(left, top + 0.5), (left, bottom - 1.6)])       # room for the labels above and below
+    ax.autoscale_view()
+    return _finish(fig)
 
 def block_spans(program: 'QProgram', level: int, *, time_axis: bool = True, even_rows: bool = False,
                 classical: bool = False, time_scale: float = 1.0) -> list[tuple[str, list[tuple[float, float]]]]:

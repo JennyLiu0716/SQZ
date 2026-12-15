@@ -40,6 +40,20 @@ phases): :func:`~zxqec.gpf.to_gpf` puts every non-Clifford phase on the leaf of 
 gadget, and :func:`~zxqec.gpf.open_leaves` takes those leaves off. ``U`` is
 Clifford, so its isometry AP normal form (:func:`~zxqec.codes.iap_normal_form`)
 and its tableau are read as above.
+
+**The supports** (:func:`clifford_supports`, the paper's Proposition 3.1). Any
+Clifford map ``D``, not only an isometry (a projector, a measurement, a block
+that post-selects), has an input support and an output support: ``D^dag D`` and
+``D D^dag`` are the same positive multiple of the projectors onto ``(ker D)^perp``
+(the inputs ``D`` does not send to zero) and onto ``Im D`` (what it can give
+out). Both are stabilizer codes, read off the Choi state of ``D`` (outputs
+first, then the bent inputs) by Gaussian elimination: the stabilizers that are
+the identity on the inputs give the output support, and those that are the
+identity on the outputs give the input support once transposed (a ``Y`` changes
+sign under transposition). With the non-Clifford phases taken off
+(:func:`clifford_plus_phases`), the output stabilizers of ``U`` that are the
+identity on the extra outputs are stabilizers of the whole diagram
+(:meth:`CliffordPlusPhases.surviving_stabilizers`, the paper's Corollary E.3).
 """
 
 from __future__ import annotations
@@ -57,7 +71,7 @@ from .pauli import PauliString
 from .pauli import phase_sum as _sum
 
 __all__ = ['CliffordTableau', 'clifford_tableau', 'CliffordPlusPhases', 'clifford_plus_phases',
-           'NotCliffordError']
+           'CliffordSupports', 'clifford_supports', 'NotCliffordError']
 
 
 class NotCliffordError(ValueError):
@@ -282,6 +296,41 @@ class CliffordPlusPhases:
     def __str__(self) -> str:
         return self.describe()
 
+    def surviving_stabilizers(self) -> list[PauliString]:
+        """Stabilizers of the whole diagram on its ``k_out`` outputs that this form proves (Corollary E.3).
+
+        The output stabilizers of ``clifford`` (:func:`clifford_supports`) that are the
+        identity on the extra outputs, where the phase effects sit, in reduced row
+        echelon form. Each ``P`` of them satisfies ``P F = F`` for the diagram ``F``,
+        whatever the angles of the effects. The list can be shorter than the
+        stabilizer group of ``F``, or empty; it does not tell whether ``F`` is zero.
+        Raises ``NotACodeError`` when ``clifford`` is zero (then ``F`` is zero).
+        """
+        from .code import NotACodeError
+        from .iapnf import _Pauli
+        sup = clifford_supports(self.clifford)
+        if sup.zero:
+            raise NotACodeError("the Clifford part is the zero map, so the diagram is zero")
+        n = self.k_out + len(self.phases)
+        gens = [_Pauli.of(p) for p in sup.output_stabilizers]
+        return [_as_string(p) for p in _trivial_on(gens, list(range(self.k_out, n)), n)]
+
+    def surviving_input_stabilizers(self) -> list[PauliString]:
+        """Stabilizers of the input support of the whole diagram that this form proves.
+
+        The input support of ``clifford`` (:func:`clifford_supports`): the diagram
+        ``F`` is ``clifford`` followed by effects, so every input that ``clifford``
+        sends to zero ``F`` sends to zero too; the inputs ``F`` keeps lie inside the
+        ones ``clifford`` keeps, and each ``P`` of the list satisfies ``F P = F``.
+        As for the outputs, the list can be shorter than the true one. Raises
+        ``NotACodeError`` when ``clifford`` is zero.
+        """
+        from .code import NotACodeError
+        sup = clifford_supports(self.clifford)
+        if sup.zero:
+            raise NotACodeError("the Clifford part is the zero map, so the diagram is zero")
+        return list(sup.input_stabilizers)
+
 
 def clifford_plus_phases(g: BaseGraph) -> CliffordPlusPhases:
     """``g`` as a Clifford diagram followed by phase effects; see the module docstring.
@@ -313,6 +362,117 @@ def clifford_plus_phases(g: BaseGraph) -> CliffordPlusPhases:
     except (ValueError, NotImplementedError) as e:      # NotACodeError is a ValueError
         out.tableau, out.normal_form, out.why = None, None, str(e)
     return out
+
+
+# -- the supports of a Clifford map (Proposition 3.1) ---------------------------------------------
+
+@dataclass
+class CliffordSupports:
+    """The input and output supports of a Clifford map ``D: k_in -> k_out`` (the paper's Proposition 3.1).
+
+    ``output_stabilizers`` generate the stabilizer group of ``Im D``, on the
+    outputs; ``input_stabilizers`` that of ``(ker D)^perp``, the inputs that ``D``
+    does not send to zero, on the inputs. ``D D^dag = c Pi_out`` and
+    ``D^dag D = c Pi_in`` for their projectors and one ``c > 0``. Both lists are in
+    reduced row echelon form; a sign may be a Boolean polynomial in measurement
+    outcomes, as in :func:`~zxqec.codes.code_of`. ``detectors`` are the parities
+    of outcomes that must be 0: in a run where one of them is 1, ``D`` is zero.
+    ``zero``: ``D`` is zero in every run, and both lists are empty.
+    """
+    k_in: int
+    k_out: int
+    input_stabilizers: list[PauliString]
+    output_stabilizers: list[PauliString]
+    detectors: list[Any] = field(default_factory=list)
+    zero: bool = False
+
+    @property
+    def k(self) -> int | None:
+        """``log2`` of the rank of ``D``: the logical qubits it carries through (``None`` for the zero map)."""
+        return None if self.zero else self.k_out - len(self.output_stabilizers)
+
+    def describe(self) -> str:
+        if self.zero:
+            return "Clifford map {} -> {}: the zero map".format(self.k_in, self.k_out)
+        show = lambda ps: ', '.join(str(p) for p in ps) if ps else 'none (every state)'
+        lines = ["Clifford map {} -> {}, rank 2^{}".format(self.k_in, self.k_out, self.k),
+                 "  input support (the inputs it keeps):    " + show(self.input_stabilizers),
+                 "  output support (what it can give out):  " + show(self.output_stabilizers)]
+        if self.detectors:
+            lines.append("  zero unless: " + ', '.join('{} = 0'.format(d) for d in self.detectors))
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.describe()
+
+
+def clifford_supports(g: BaseGraph) -> CliffordSupports:
+    """The input and output supports of the Clifford map ``g`` (Proposition 3.1), read off its Choi state.
+
+    ``g`` may be any Clifford map: an isometry (its input support is then every
+    input state), a projector, a measurement with symbolic results, a block that
+    post-selects. The stabilizers of the Choi state (outputs first, then the
+    bent inputs) that are the identity on the inputs give the output support;
+    those that are the identity on the outputs give the input support, after a
+    transpose: the sign of a string with an odd number of ``Y`` changes. Gaussian
+    elimination only, polynomial in the size of ``g``.
+
+    Raises :class:`NotCliffordError` for a phase that is not a multiple of
+    ``pi/2`` (use :meth:`CliffordPlusPhases.surviving_stabilizers` for those),
+    and :class:`~zxqec.codes.OutcomeDependentCodeError` if the stabilizers, not
+    only their signs, depend on the outcomes.
+    """
+    from ..gpf import reduce_gpf
+    from .iapnf import _Pauli
+    _check_clifford(g)
+    k_in, k_out = len(g.inputs()), len(g.outputs())
+    res = reduce_gpf(g.copy())
+    if res.is_zero:
+        return CliffordSupports(k_in, k_out, [], [], zero=True)
+    n = k_out + k_in
+    outs, ins = list(range(k_out)), list(range(k_out, n))
+    gens = [_Pauli.of(p) for p in _choi_generators(res.to_graph())] if n else []
+    output = [_as_string(p) for p in _trivial_on(gens, ins, n)]
+    inputs = [_transposed(_as_string(p)) for p in _trivial_on(gens, outs, n)]
+    if k_out - len(output) != k_in - len(inputs):
+        raise RuntimeError("the two supports have different dimensions: {} -> {}, {} and {} stabilizers".format(
+            k_in, k_out, len(inputs), len(output)))
+    return CliffordSupports(k_in, k_out, inputs, output, list(res.detectors))
+
+
+def _trivial_on(gens: list[Any], columns: list[int], n: int) -> list[Any]:
+    """Generators, in reduced row echelon form on the other qubits, of the subgroup that is the identity on ``columns``.
+
+    ``gens`` are independent signed Paulis (:class:`~zxqec.codes.iapnf._Pauli`) on ``n``
+    qubits; the result is on the remaining qubits, in their order.
+    """
+    from .flow import _echelon
+    from .gf2 import nullspace
+    from .iapnf import _Pauli, _product
+    keep = [c for c in range(n) if c not in columns]
+    if not gens:
+        return []
+    if columns:
+        a = np.array([np.concatenate([p.x[columns], p.z[columns]]) for p in gens], np.uint8)
+        combos = nullspace(a.T.copy())
+    else:
+        combos = np.eye(len(gens), dtype=np.uint8)
+    sub = []
+    for c in combos:
+        p = _product(gens, c, n)
+        sub.append(_Pauli(p.x[keep], p.z[keep], p.e, p.s))
+    return _echelon(sub, len(keep))
+
+
+def _as_string(p: Any) -> PauliString:
+    """The signed Pauli ``p`` (:class:`~zxqec.codes.iapnf._Pauli`) as a :class:`PauliString`."""
+    return PauliString.from_arrays(p.x, p.z, p.sign())
+
+
+def _transposed(p: PauliString) -> PauliString:
+    """``p^T``: ``X`` and ``Z`` are symmetric and ``Y^T = -Y``."""
+    ys = sum(a & b for a, b in zip(p.x, p.z))
+    return PauliString(p.x, p.z, _sum([p.sign, ys % 2]))
 
 
 # -- helpers --------------------------------------------------------------------------------------

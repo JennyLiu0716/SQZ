@@ -26,6 +26,9 @@
 * :class:`ParityControlled` -- a correction applied when the XOR of some
   measurement outcomes is 1 (feed-forward), kept symbolic in the diagram;
 * :func:`program_from_stim` -- a program from a circuit in Stim's text format;
+* :meth:`QProgram.check_borders` -- do the blocks of a level fit together: at each
+  border the arriving code against the code the next block keeps (the paper's
+  Proposition 3.1; :meth:`QProgram.block_supports`, :mod:`~zxqec.qprogram.borders`);
 * :func:`compare_programs` -- two programs compared block by block: the same
   codes, the same logical operations up to a Pauli frame, the same detectors;
 * :func:`check_detectors` -- declared detectors (e.g. Stim's ``DETECTOR`` lines)
@@ -52,6 +55,7 @@
   trying every pattern is too slow; :func:`branch_model` is what the solver is told.
 """
 
+from .borders import BlockSupports, Border, BorderReport
 from .compare import BlockComparison, ProgramComparison, compare_programs
 from .declared import DeclaredDetector, DetectorCheck, check_detectors
 from .distance import (CircuitDistance, Fault, NotCliffordError, NotPhaseFreeError, TRemovalError, circuit_distance,
@@ -68,6 +72,7 @@ from .rewrites import REWRITES, ReducedBlock, ReducedLevel, register_rewrite
 from .stim_text import StimCircuit, parse_stim, program_from_stim
 
 __all__ = ['QProgram', 'Stage', 'same_layer', 'Block', 'LevelManager', 'ParityControlled',
+           'BlockSupports', 'Border', 'BorderReport',
            'StimCircuit', 'parse_stim', 'program_from_stim',
            'BlockComparison', 'ProgramComparison', 'compare_programs',
            'DeclaredDetector', 'DetectorCheck', 'check_detectors',

@@ -30,12 +30,17 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   in its normal form on the chip (`gpf_checks`, `draw_blocks_3d`, `save_panels`), and the wiring
   error put back: levels 1 and 2 flag it, level 0 shows the [[9,1,1]] code after stage 5, level 3
   still says H. Makes the figures of the levels appendix (saved to `figures/`); measured ends.
+  Last section: the code at every border of level 1 (`check_borders`, the paper's Proposition 3.1),
+  drawn with `draw_program(..., borders=...)` and one box per block (`draw_block_boxes`): the code
+  changes on purpose at the decoder, and the wiring error adds a second change, which the check of
+  each block alone does not show at level 1.
 - [FoldHFigure.ipynb](FoldHFigure.ipynb) — the paper's figure of the fold-transversal H (panels a-d)
   and the numbers of Section 4.1, for the program with each ancilla prepared in the block that first
   uses it, a post-selected (phase-free) encoder, a measured decoder, and the turn in two ticks of its own
   (`build_program(prepare_when_used=True, post_select_encoder=True, cross_inside=True)`): H and a Z
   that the decoder's results switch on, 313 spiders, 24 detectors. Panel (b) is shaded by block
-  (`draw_program(..., time_scale=2)`).
+  (`draw_program(..., time_scale=2)`). At the end, the levels figure of the paper's Appendix H for the
+  same program (`view_levels_3d`): the eight stages, and the whole program as one block (313 -> 2 spiders).
 - [TInjectionWalkthrough.ipynb](TInjectionWalkthrough.ipynb) — **start here.** The running example
   of the paper, for a reader with no error-correction background: the ideas first (Pauli operators,
   codes, stabilizers, transversal gates, injection) with pictures, then the three questions answered
@@ -304,7 +309,9 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   the code space. The injection is first shown on two qubits in ZX, as in PyZX's
   `demos/BooleanRewrites.ipynb` (the outcome cancels under push-Pauli and fusion); with the
   correction added (`ParityControlled`), the levelled-up 20-qubit protocol reduces to the same
-  one-gadget diagram, `T` in every run.
+  one-gadget diagram, `T` in every run. §10: the borders between the stages (`check_borders`) and each
+  stage as a box with its normal form (`draw_block_boxes`); the stage with the `T` gate is its
+  Clifford part `U` with a lollipop for the `T`, as in the paper's Figure 13.
 - [TrackingOutcomeVariables.ipynb](TrackingOutcomeVariables.ipynb) — why a reduced diagram shows
   only 8 of the 34 measurement outcomes, although each occurs once in the circuit. A one-gate example
   where the same measurement both keeps and loses its variable, the character-sum rule behind it, the

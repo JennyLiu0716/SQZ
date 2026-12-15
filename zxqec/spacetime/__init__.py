@@ -22,7 +22,8 @@ data, ASAP scheduling, ``time_slice``):
   data and :func:`induced_subdiagram`, which cuts any set of spiders out of a
   program graph as a valid ZX-diagram;
 * :mod:`~zxqec.spacetime.drawing` -- :func:`draw_program` (2D, time axis,
-  block shading), :func:`draw_graph` (the same for any diagram), :func:`draw_slice` /
+  block shading, borders between blocks), :func:`draw_block_boxes` (each block as a box
+  with its normal form), :func:`draw_graph` (the same for any diagram), :func:`draw_slice` /
   :func:`draw_program_slices` (one time step of the 2+1D view, flat), :func:`draw_stage_layout` (one stage
   flat on the chip) and :func:`draw_program_3d` / :func:`draw_graph_3d` (2D space
   + 1D time) with matplotlib, for scripts and static figures; :func:`draw_level_3d`
@@ -49,8 +50,8 @@ from .subdiagram import (
 )
 from .drawing import (VIEWS, draw_checks, draw_graph, draw_graph_3d, draw_level_3d, draw_program, draw_program_3d,
                       draw_program_slices, draw_program_views, draw_slice, draw_slices, draw_stage_layout,
-                      block_layout_3d, block_spans, draw_block_3d, draw_blocks_3d, level_layout_3d, save_panels,
-                      slice_vertices)
+                      block_layout_3d, block_normal_form, block_spans, draw_block_3d, draw_block_boxes,
+                      draw_blocks_3d, level_layout_3d, save_panels, slice_vertices)
 from .topology import Topology
 from .web import draw_program_web, draw_web
 from .levels_view import LevelsView, LevelsView3D, view_levels, view_levels_3d
@@ -66,6 +67,7 @@ __all__ = [
     'draw_program', 'draw_graph', 'draw_checks', 'draw_program_3d', 'draw_graph_3d', 'draw_program_views', 'VIEWS',
     'slice_vertices', 'draw_slice', 'draw_slices', 'draw_program_slices', 'draw_stage_layout',
     'draw_level_3d', 'level_layout_3d', 'draw_block_3d', 'block_layout_3d', 'draw_blocks_3d', 'block_spans', 'save_panels',
+    'draw_block_boxes', 'block_normal_form',
     'draw_web', 'draw_program_web',
     'view_levels', 'LevelsView', 'view_levels_3d', 'LevelsView3D',
     'relax_layout', 'draw_relaxed', 'draw_relaxed_3d', 'relaxed_topology', 'RELAX_METHODS', 'SHADE_COLORS',
