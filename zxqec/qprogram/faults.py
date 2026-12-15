@@ -143,6 +143,7 @@ class ErrorFormulas:
     _base_runs: Any = field(default=None, repr=False)
     _noisy_cache: dict[int, Any] = field(default_factory=dict, repr=False)
     _shares: dict[int, dict[str, float]] = field(default_factory=dict, repr=False)
+    _logical_errors: dict[int, float | None] = field(default_factory=dict, repr=False)
 
     # -- signatures ---------------------------------------------------------------------
 
@@ -456,12 +457,32 @@ class ErrorFormulas:
         """
         return dict(self._outcomes(self.mask(errors)))
 
+    def logical_error(self, errors: dict[int, str]) -> float:
+        """The probability that a run with these errors is kept and then found in the wrong logical state.
+
+        A kept run whose logical state differs is ``'wrong'`` in :meth:`outcomes`, however small
+        the difference. Here it counts with ``1 - F``, ``F`` the fidelity with the noiseless
+        state of that run: the probability that an ideal measurement of the logical state finds
+        the orthogonal one. This is how logical error rates are usually defined, e.g. for
+        magic states (a logical ``X`` on a ``T`` state has ``F = 1/2``, a logical ``Z`` has ``F = 0``). For
+        a program with inputs, ``F`` is the fidelity of the maps (of their Choi states).
+        """
+        return self._logical_error(self.mask(errors))
+
+    def _logical_error(self, m: int) -> float:
+        self._outcomes(m)
+        error = self._logical_errors[m]
+        if error is None:
+            raise NotImplementedError("logical_error: a run without errors gives a mixed state, not a pure one")
+        return error
+
     def _outcomes(self, m: int) -> dict[str, float]:
         import numpy
 
         from ..gpf import boolean_variables, evaluate_phase
         if m in self._shares:
             return self._shares[m]
+        self._logical_errors[m] = 0.0
         if self._verdict(m) == 'caught':
             self._shares[m] = {'caught': 1.0, 'harmless': 0.0, 'wrong': 0.0}
             return self._shares[m]
@@ -481,13 +502,15 @@ class ErrorFormulas:
         keys = sorted({v for v in names if v in results} | {v for d in self._checks for v in _variables(d)}
                       | set(b_keys))
         inner = sorted(names - results)
-        runs_full = _runs(full, own, keys, inner)
-        runs_decoded = _runs(decoded, own, keys, inner) if decoded is not None else runs_full
+        # of the full output only the weight is needed; its Choi matrix has 4^n entries, too many for 19 qubits
+        runs_decoded = _runs(full if decoded is None else decoded, own, keys, inner)
+        weights = ({key: float(numpy.real(numpy.trace(choi))) for key, (choi, _size) in runs_decoded.items()}
+                   if decoded is None else _runs(full, own, keys, inner, weights=True))
         at = [keys.index(v) for v in b_keys]
         scale = self._decoder_scale() if decoded is not None else 1.0
         shares = {'caught': 0.0, 'harmless': 0.0, 'wrong': 0.0}
-        for key, (choi, _size) in runs_full.items():
-            weight = float(numpy.real(numpy.trace(choi)))
+        differs: float | None = 0.0
+        for key, weight in weights.items():
             values = dict(zip(keys, key))
             if any(evaluate_phase(d, values) for d in self._checks):
                 shares['caught'] += weight
@@ -501,9 +524,13 @@ class ErrorFormulas:
             b, b_size = base_runs.get(tuple(key[i] for i in at), (None, 0.0))
             same = b_size > zero and numpy.allclose(a / numpy.trace(a), b / numpy.trace(b), atol=1e-8)
             shares['harmless' if same else 'wrong'] += passed
+            if not same and differs is not None:
+                fidelity = _fidelity(a, b) if b_size > zero else 0.0
+                differs = None if fidelity is None else differs + passed * (1.0 - fidelity)
         total = sum(shares.values())
         self._shares[m] = ({k: v / total for k, v in shares.items()} if total > 0
                            else {'caught': 1.0, 'harmless': 0.0, 'wrong': 0.0})
+        self._logical_errors[m] = differs / total if differs and total > 0 else differs
         return self._shares[m]
 
     def _decoder_scale(self) -> float:
@@ -621,8 +648,11 @@ class ErrorFormulas:
         gate are Pauli errors and do the same in every run, so the verdict
         (:meth:`classify`) is the run's. Faults that flip a ``T`` gate can be caught in
         some runs and not in others; for them the run's end is drawn from the shares
-        of :meth:`outcomes`. The share of ``'wrong'`` among the runs that are not
-        ``'caught'`` estimates the logical error rate after the checks.
+        of :meth:`outcomes`. ``'wrong'`` counts every kept run whose logical state differs,
+        however little; a logical error rate weighs it by the fidelity
+        (:meth:`logical_error`), so it is at most the share of ``'wrong'`` among the kept runs.
+        The noise here has no errors on waiting qubits or measurement results;
+        :func:`~zxqec.qprogram.circuit_noise` reads those from a circuit file.
         """
         rng = random.Random(seed)
         faults = self.single_faults(per)
@@ -769,6 +799,16 @@ def _compare_runs(g: Any, constraints: list[Any], noiseless: tuple[list[str], di
     return 'harmless' if passed else 'caught'
 
 
+def _fidelity(a: Any, b: Any) -> float | None:
+    """The fidelity of the state (or map) ``a``, a Choi matrix that may be mixed, with the pure ``b``; any scalars.
+    None when ``b`` is not pure."""
+    import numpy
+    size = float(numpy.real(numpy.trace(b)))
+    if not numpy.isclose(float(numpy.real(numpy.trace(b @ b))), size ** 2, rtol=1e-8):
+        return None
+    return float(numpy.real(numpy.trace(a @ b))) / (float(numpy.real(numpy.trace(a))) * size)
+
+
 def _zero_size(noiseless: dict[Any, tuple[Any, float]]) -> float:
     """The size (see :func:`_runs`) at or below which a run's map is zero, from the ``noiseless`` runs.
 
@@ -791,13 +831,13 @@ def _result_names(program: QProgram) -> set[str]:
             for g in st.circuit.gates if g.name == 'Measurement'}
 
 
-def _runs(g: Any, constraints: list[Any], keys: Sequence[str],
-          inner: Sequence[str]) -> dict[tuple[int, ...], tuple[Any, float]]:
+def _runs(g: Any, constraints: list[Any], keys: Sequence[str], inner: Sequence[str], weights: bool = False) -> Any:
     """``{values of the results in keys: (Choi matrix, largest entry of the tensors)}``, over the runs allowed.
 
     A run is allowed when some values of the other variables of ``constraints`` satisfy them. The ``inner``
     variables of ``g`` (values that nobody reads) are summed as a mixture: the Choi matrix of a run is the sum
-    of ``|t><t|`` over their allowed values, ``t`` the tensor of ``g``. One contraction per distinct map.
+    of ``|t><t|`` over their allowed values, ``t`` the tensor of ``g``. One contraction per distinct map. With
+    ``weights``, each run has only the trace of its Choi matrix, which needs far less memory for many outputs.
     """
     import numpy
 
@@ -807,7 +847,8 @@ def _runs(g: Any, constraints: list[Any], keys: Sequence[str],
     from ..gpf import boolean_variables
     reads = [v for v in list(keys) + list(inner) if v in set(boolean_variables(g))]
     tensors: dict[tuple[int, ...], Any] = {}                # one contraction per value of what g reads
-    out: dict[tuple[int, ...], tuple[Any, float]] = {}
+    norms: dict[tuple[int, ...], float] = {}
+    out: dict[tuple[int, ...], Any] = {}
     for key, values in branches.items():
         choi: Any = 0
         size = 0.0
@@ -815,15 +856,27 @@ def _runs(g: Any, constraints: list[Any], keys: Sequence[str],
             subs = dict(zip(keys, key))
             subs.update(zip(inner, inner_values))
             read = tuple(subs[v] for v in reads)
-            if read not in tensors:
+            if read not in (norms if weights else tensors):
                 used = {v: subs[v] for v in reads}
                 h = g.substitute_variables(used) if used else g
-                tensors[read] = h.to_tensor(preserve_scalar=True).reshape(-1)
+                t = _entries(h)
+                if weights:
+                    norms[read] = float(numpy.vdot(t, t).real)
+                else:
+                    tensors[read] = t
+            if weights:
+                choi = choi + norms[read]
+                continue
             t = tensors[read]
             choi = choi + numpy.outer(t, t.conj())
             size = max(size, float(numpy.abs(t).max()))
-        out[key] = (choi, size)
+        out[key] = choi if weights else (choi, size)
     return out
+
+
+def _entries(g: Any) -> Any:
+    """The entries of the tensor of ``g``, a diagram without variables, as one vector."""
+    return g.to_tensor(preserve_scalar=True).reshape(-1)
 
 
 def _allowed(constraints: list[Any], keep: list[str]) -> list[dict[str, int]]:

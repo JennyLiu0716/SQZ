@@ -86,8 +86,13 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   the sign of one phase gadget (`phase_polynomial` shows the 15), and each pattern of faults is decided from short
   formulas. The answer is 2: 48 pairs, each with an X error on a T gate of the double-check; with S in place of T
   all 48 are caught or harmless. The checks come from the diagram (`check_detectors`: the same 26 as the file),
-  rates come from random faults without simulation, and every verdict is checked the slow way. A small two-round
+  rates come from random faults at every place of the published noise, without simulation, and every verdict is checked the slow way. A small two-round
   example shows the idea first.
+- [CultivationCircuitNoise.ipynb](CultivationCircuitNoise.ipynb) — the noise of the published circuits, with errors on
+  qubits that wait and on measurement results too. `circuit_noise` reads the noise lines of the file (`uniform_noise`
+  adds them when there are none) and maps every error to a switch that is already in the diagram. The fault distances
+  stay 2 (d = 3) and 3 (d = 5); the wrong pairs at d = 3 become 96. `series` gives the share of kept runs and the
+  logical error rate for up to two faults, exactly the published numbers (arXiv:2609.18922).
 - [CultivationFaultsD3.ipynb](CultivationFaultsD3.ipynb) — the same question with every Pauli fault after every
   gate (X, Y or Z after a one-qubit gate, any of the 15 two-qubit Paulis after a CNOT), in one reduced diagram,
   and a solver (`search_lowest_wrong`) that finds the fewest faults that are wrong: 2 with real T gates (3 with S in

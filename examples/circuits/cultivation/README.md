@@ -21,6 +21,11 @@ detectors it derives (`zxqec.qprogram.program_from_stim`). The second circuit of
 a noiseless projection used to check the output in simulation, is not part of the protocol and is not
 included.
 
+`d3_cultivation_unitary.stim` is another d = 3 circuit, with the *unitary* injection of Gidney, Shutty and
+Jones: the first part of `d5_cultivation.stim` below, up to the end of its d = 3 double-check, with the lines about
+waiting qubits and coordinates cut down to its 15 qubits. Its 518 noise locations are those of the standalone d = 3
+circuit whose rates K. H. Wan and A. Zapirain compute exactly (arXiv:2609.18922).
+
 ## d = 5
 
 `d5_cultivation.stim` is the d = 5 protocol with real `T` gates: injection, the d = 3 double-check,
@@ -38,7 +43,8 @@ It follows Gidney, Shutty and Jones with their *unitary* injection, so its first
 the d = 3 file above, which uses a different injection. Gidney et al.'s own circuits (Zenodo record
 10.5281/zenodo.13777072) use `S` and `S_DAG` in place of `T` and `T_DAG`, so that Stim can simulate
 them; this one has the real gates. Its noise lines (`DEPOLARIZE1`, `X_ERROR`, ...) and the flip
-probabilities of noisy measurements are kept as published; `program_from_stim` skips them. Its
+probabilities of noisy measurements are kept as published; `program_from_stim` leaves them out of the
+program, and `zxqec.qprogram.circuit_noise` reads them. Its
 `DETECTOR` lines are used, as for d = 3, only for comparison.
 
 ## d = 5, as Gidney et al. published it

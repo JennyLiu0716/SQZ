@@ -33,8 +33,9 @@ into a :class:`QProgram`.
   Y), copied onto the helper by a ``CNOT``, and turned back after the helper is
   measured. The helper's outcome is the product's ``c[i]``.
 * The program is the noiseless circuit: noise channels (``DEPOLARIZE1``,
-  ``X_ERROR``, ...) are skipped, and so is the flip probability of a noisy
-  measurement such as ``MX(0.001)``.
+  ``X_ERROR``, ...) are left out, and so is the flip probability of a noisy
+  measurement such as ``MX(0.001)``. The noise lines are returned separately, in
+  :attr:`StimCircuit.noise`, for :func:`~zxqec.qprogram.circuit_noise`.
 * ``DETECTOR`` and ``OBSERVABLE_INCLUDE`` are *not* used to build the program;
   they are returned separately, translated to lists of outcome names, so that
   the detectors the authors wrote by hand can be compared with the ones the
@@ -106,6 +107,7 @@ class StimCircuit:
     detectors: list[list[str]] = field(default_factory=list)       #: outcome names of each DETECTOR
     detector_coords: list[tuple[float, ...]] = field(default_factory=list)
     observables: dict[int, list[str]] = field(default_factory=dict)
+    noise: list[tuple[int, Instruction]] = field(default_factory=list)   #: noise lines: (instructions before it, line)
 
 
 _LINE = re.compile(r'^\s*([A-Z_][A-Z0-9_]*)(\(([^)]*)\))?\s*(.*)$')
@@ -118,6 +120,7 @@ def parse_stim(text: str) -> StimCircuit:
     detectors: list[list[str]] = []
     dcoords: list[tuple[float, ...]] = []
     observables: dict[int, list[str]] = {}
+    noise: list[tuple[int, Instruction]] = []
     count = 0
     top = -1
     for raw in text.splitlines():
@@ -149,7 +152,10 @@ def parse_stim(text: str) -> StimCircuit:
         if name == 'QUBIT_COORDS':
             coords[int(targets[0])] = args
             continue
-        if name in _ANNOTATIONS or name in _NOISE:
+        if name in _NOISE:
+            noise.append((len(instrs), Instruction(name, args, targets)))
+            continue
+        if name in _ANNOTATIONS:
             continue
         if name not in _SUPPORTED:
             raise ValueError("unsupported instruction {} (supported: {})".format(name, sorted(_SUPPORTED)))
@@ -178,7 +184,7 @@ def parse_stim(text: str) -> StimCircuit:
         top = max([top] + qs)
         instrs.append(Instruction(name, args, tuple(targets)))
     qubits = max(top + 1, max(coords, default=-1) + 1)
-    return StimCircuit(instrs, qubits, count, coords, detectors, dcoords, observables)
+    return StimCircuit(instrs, qubits, count, coords, detectors, dcoords, observables, noise)
 
 
 def _gates(ins: Instruction, first_bit: int, first_helper: int = -1) -> list[Any]:

@@ -382,11 +382,8 @@ def test_a_verdict_does_not_depend_on_the_size_of_the_tensors(monkeypatch, facto
     assert set(verdicts) == {'caught', 'harmless', 'wrong'}
     shares = [plain.outcomes(e) for e in errors]
     counts = pauli_errors(p, 1, [0, 1, 2], letter='X').counts
-    runs = faults_module._runs
-
-    def scaled(*args):
-        return {key: (choi * factor ** 2, size * factor) for key, (choi, size) in runs(*args).items()}
-    monkeypatch.setattr(faults_module, '_runs', scaled)
+    entries = faults_module._entries
+    monkeypatch.setattr(faults_module, '_entries', lambda g: factor * entries(g))
     ef = error_formulas(p)
     assert [ef.classify(e) for e in errors] == verdicts
     assert [ef.classify_directly(e) for e in errors] == verdicts
