@@ -480,8 +480,9 @@ def _circuit(program: QProgram, first: int, last: int, kind: str, p: float, code
         clean.append(line)
         noisy.append(line)
 
-    if first == 0:
-        for q, state in sorted(program._initial_states.items()):
+    for q, state in sorted(program._initial_states.items()):
+        use = program._first_use(q) if program._prepare_when_used else 0
+        if use is not None and use >= first:              # prepared in these stages (before them, the code has it)
             both('R {}'.format(q))
             if state == '+':
                 both('H {}'.format(q))

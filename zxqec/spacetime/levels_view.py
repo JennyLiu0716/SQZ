@@ -29,7 +29,13 @@
   the outcomes in its phases written modulo the detectors removed on the way
   (:func:`~zxqec.gpf.phases_modulo`, in the earliest outcomes possible, as the
   examples draw a normal form), or, with *plain diagram* ticked, as cut out of the
-  master graph;
+  master graph; the button *auto topology* below it shows the code after the block
+  instead, by its shape: its checks (:func:`~zxqec.codes.check_diagram`), laid out from
+  their edges alone (:func:`~zxqec.spacetime.draw_relaxed`), and its name. Only the part
+  that the block touches is shown: of two separate codes, the one its gates act on. A
+  block that joins no qubits (single-qubit gates, a permutation) has no shape of its
+  own, and its qubits are drawn apart. Block by block one sees, e.g., a [[7,1,3]] code
+  become a [[15,1,3]] code. CSS codes only;
 * below, what the block is: its name, role and rewrite, its stages, the blocks it
   was made from, its spider counts before and after the rewrite, and the
   detectors the rewrite removed;
@@ -134,13 +140,16 @@ class LevelsView:
         self.level = level
         self.index = index
         self.plain = False
+        self.auto = False                          #: the right picture is the code after the block, by its shape
+        self._auto_diagrams: dict[Any, Any] = {}   # block -> its diagram, or why there is none
+        self._auto_seed = 0                        # the random start of its layout
         self.controls = controls
         self._program_figsize = program_figsize
         self._block_figsize = block_figsize
         self._level_figsize = level_figsize
         self._program_pictures: dict[int, _Picture] = {}
         self._level_pictures: dict[int, _Picture] = {}
-        self._block_pictures: dict[tuple[Any, bool], _Picture] = {}
+        self._block_pictures: dict[tuple[Any, ...], _Picture] = {}
         self.program_moves: dict[Any, tuple[float, float]] = {}            #: vertex -> (row, qubit)
         self.level_moves: dict[int, dict[Any, tuple[float, float]]] = {}
         self.block_moves: dict[tuple[Any, bool], dict[Any, tuple[float, float]]] = {}
@@ -154,18 +163,21 @@ class LevelsView:
         n = program.levels.num_levels
         self.slider: Any = None
         self.check: Any = None
+        self.button_auto: Any = None
         if controls:
             self.slider = Slider(self.fig.add_axes([0.07, 0.04, 0.30, 0.03]), 'level', 0, max(n - 1, 1),
                                  valinit=level, valstep=1)
             self.button_prev = Button(self.fig.add_axes([0.42, 0.025, 0.08, 0.05]), '< block')
             self.button_next = Button(self.fig.add_axes([0.51, 0.025, 0.08, 0.05]), 'block >')
             self.check = CheckButtons(self.fig.add_axes([0.61, 0.015, 0.13, 0.07]), ['plain diagram'], [False])
+            self.button_auto = Button(self.fig.add_axes([0.82, 0.32, 0.11, 0.035]), 'auto topology')
             self.button_spread = Button(self.fig.add_axes([0.75, 0.025, 0.11, 0.05]), 'spread out block')
             self.button_reset = Button(self.fig.add_axes([0.87, 0.025, 0.11, 0.05]), 'reset positions')
             self.slider.on_changed(lambda v: self.set_level(int(round(v))))
             self.button_prev.on_clicked(lambda _e: self.set_block(self.index - 1))
             self.button_next.on_clicked(lambda _e: self.set_block(self.index + 1))
             self.check.on_clicked(lambda _l: self.set_plain(self.check.get_status()[0]))
+            self.button_auto.on_clicked(lambda _e: self.set_auto(not self.auto))
             self.button_spread.on_clicked(lambda _e: self.spread_block())
             self.button_reset.on_clicked(lambda _e: self.reset_positions())
         self.fig.canvas.mpl_connect('key_press_event', self._key)
@@ -209,7 +221,21 @@ class LevelsView:
             self.plain = plain
             if self.check is not None and self.check.get_status()[0] != plain:      # set from code: tick the box too
                 self.check.set_active(0)
-            self.redraw()
+            if plain and self.auto:                      # one picture at a time
+                self.set_auto(False)
+            else:
+                self.redraw()
+
+    def set_auto(self, auto: bool) -> None:
+        """Show the code after the selected block, by its shape, instead of the block's diagram (the button)."""
+        if auto != self.auto:
+            self.auto = auto
+            if self.button_auto is not None:
+                self.button_auto.label.set_text('back to the diagram' if auto else 'auto topology')
+            if auto and self.plain:
+                self.set_plain(False)
+            else:
+                self.redraw()
 
     def _key(self, event: Any) -> None:
         moves = {'left': lambda: self.set_block(self.index - 1), 'right': lambda: self.set_block(self.index + 1),
@@ -240,11 +266,17 @@ class LevelsView:
         """Lay the block picture out with PyZX's force-directed layout (``auto_layout_vertex_locs``).
 
         Its positions become moves of the block, so spiders can still be dragged
-        afterwards; ``seed`` makes the (random) start repeatable.
+        afterwards; ``seed`` makes the (random) start repeatable. With *auto topology*
+        on, that picture is laid out again from another start instead, for when one came
+        out folded.
         """
         import random
         from pyzx.drawing import auto_layout_vertex_locs
 
+        if self.auto:
+            self._auto_seed += 1
+            self.redraw()
+            return
         key = (self.program.block(self.level, self.index), self.plain)
         g = (self.program.block_graph(self.level, self.index, classical=False) if self.plain
              else self.program.reduced_block(self.level, self.index).graph)
@@ -266,6 +298,7 @@ class LevelsView:
         self._program_pictures.clear()
         self._level_pictures.clear()
         self._block_pictures.clear()
+        self._auto_seed = 0
         self.redraw()
 
     def _toolbar_busy(self) -> bool:
@@ -278,7 +311,7 @@ class LevelsView:
             return 'program'
         if event.inaxes is self.ax_level:
             return 'level'
-        if event.inaxes is self.ax_block:
+        if event.inaxes is self.ax_block and not self.auto:
             return 'block'
         return None
 
@@ -430,7 +463,70 @@ class LevelsView:
             self.level, " " if self.controls else "\n", rl.spiders, "\noutcomes modulo its {} detectors".format(len(rl.detectors))
             if rl.detectors else ""), fontsize=9)
 
+    def _auto_diagram(self) -> Any:
+        """The selected block's diagram, the checks' colour and a caption; or a string: why there is none.
+
+        The code after the block, only the parts (independent codes) that the block's gates
+        touch. A block that joins no qubits (single-qubit gates, a permutation) has no shape
+        of its own: the qubits it acts on, each apart.
+        """
+        from pyzx.spacetime import used_qubits
+
+        from ..codes.checks import check_diagram
+        from ..qprogram.summary import _short
+        from .subdiagram import get_logical_qubit
+
+        p, block = self.program, self.program.block(self.level, self.index)
+        if block not in self._auto_diagrams:
+            gates = [used_qubits(g) for s in block.stages for g in p.stage(s).circuit.gates]
+            moved = [k for s in block.stages for k, to in enumerate(p.stage(s).perm or ()) if to != k]
+            touched = {q for qs in gates for q in qs} | set(moved)
+            try:
+                code = p.code_at(block.last).data()
+                parts = [c for c in code.blocks() if touched & set(c.qubits)]
+                if not parts:
+                    raise ValueError("it touches no qubit of the code after it")
+                if not any(c.stabilizers for c in parts):
+                    raise ValueError("the qubits after it are not encoded (no checks)")
+                names = [_short(c) for c in parts]         # the same code several times: '6 x [[2,0,?]]'
+                name = ' + '.join(('' if names.count(c) == 1 else '{} x '.format(names.count(c))) + c
+                                  for c in dict.fromkeys(names))
+                if all(len(set(qs)) < 2 for qs in gates):
+                    g = p.block_graph(self.level, self.index, classical=False).clone()
+                    g.remove_vertices([v for v in list(g.vertices()) if get_logical_qubit(g, v) not in touched])
+                    found = g, None, "it joins no qubits; the code after it is " + name
+                else:
+                    qubits = {q for c in parts for q in c.qubits}
+                    if len(qubits) < code.n:
+                        code = code.restricted([j for j, q in enumerate(code.qubits) if q in qubits])
+                    kind, shade = ('X', 'Z') if any(any(s.x) for s in code.stabilizers) else ('Z', 'X')
+                    found = check_diagram(code, kind), shade, "the code after it is " + name
+                self._auto_diagrams[block] = found
+            except (ValueError, NotImplementedError) as e:
+                self._auto_diagrams[block] = "no auto topology for this block:\n" + str(e)
+        return self._auto_diagrams[block]
+
+    def _draw_auto(self, found: Any) -> None:
+        self.ax_block.clear()
+        self.ax_block.set_axis_off()
+        self.ax_block.set_title(self._block_title(), fontsize=9)
+        if isinstance(found, str):
+            self.ax_block.text(0.5, 0.5, found, ha='center', va='center', fontsize=9, wrap=True,
+                               transform=self.ax_block.transAxes)
+            return
+        from .relax import draw_relaxed
+        g, shade, _caption = found
+        key = (self.program.block(self.level, self.index), 'auto', self._auto_seed)
+        if key not in self._block_pictures:
+            fig = draw_relaxed(g, seed=self._auto_seed, shade=shade, boundaries='outward',
+                               figsize=self._block_figsize)
+            self._block_pictures[key] = _Picture(fig, {})
+        self.ax_block.imshow(self._block_pictures[key].image)
+
     def _draw_block(self) -> None:
+        if self.auto:
+            self._draw_auto(self._auto_diagram())
+            return
         bpic = self._current['block'] = self._block_picture()
         self.ax_block.clear()
         self.ax_block.imshow(bpic.image)
@@ -439,7 +535,10 @@ class LevelsView:
 
     def _block_title(self) -> str:
         block = self.program.block(self.level, self.index)
-        if self.plain or not block.rewrite:
+        if self.auto:
+            found = self._auto_diagram()
+            what = "auto topology" + ("" if isinstance(found, str) else "\n" + found[2])
+        elif self.plain or not block.rewrite:
             what = "cut out of the master graph"
         else:
             n = len(self.program.reduced_block(self.level, self.index).detectors)
@@ -496,7 +595,7 @@ def view_levels(program: 'QProgram', level: int | None = None, index: int = 0, *
 
     ``level`` (default: the highest) and ``index`` choose the block shown first.
     The figure's ``levels_view`` attribute is the :class:`LevelsView`, whose
-    ``set_level``, ``set_block``, ``set_plain``, ``move_spider`` and
+    ``set_level``, ``set_block``, ``set_plain``, ``set_auto``, ``move_spider`` and
     ``reset_positions`` act on it from code. ``controls=False`` leaves out the slider
     and the buttons, for a still figure (a paper, a saved image): the pictures and the
     text take their place; the methods still move the view.
@@ -580,7 +679,7 @@ class LevelsView3D(LevelsView):
 
     def _which(self, event: Any) -> str | None:
         # only the 2D block picture has spiders to drag: on a 3D picture the mouse turns it
-        return 'block' if event.inaxes is self.ax_block and self.ax_block.get_visible() else None
+        return 'block' if event.inaxes is self.ax_block and self.ax_block.get_visible() and not self.auto else None
 
     def _draw_program(self) -> None:
         from .drawing import _block_slabs, _block_tick_ranges, _positions, _slab, _space_extent, draw_graph_3d
@@ -647,7 +746,8 @@ class LevelsView3D(LevelsView):
 
         block = self.program.block(self.level, self.index)
         cut = self.plain or not block.rewrite    # a diagram cut out of the program has a place in space-time
-        in_3d = cut or self._block_3d
+        found = self._auto_diagram() if self.auto else None
+        in_3d = not isinstance(found, str) if self.auto else cut or self._block_3d
         self.ax_block.set_visible(not in_3d)
         self.ax_block3d.set_visible(in_3d)
         if not in_3d:
@@ -659,6 +759,11 @@ class LevelsView3D(LevelsView):
         ax.clear()
         kw = dict(ax=ax, view=self._block_view or self._view, show_phases=self._show_phases, finish=False,
                   phases_beside=self._phases_beside, hadamard_boxes=self._hadamard_boxes)
+        if self.auto:
+            from .relax import draw_relaxed_3d
+            draw_relaxed_3d(found[0], seed=self._auto_seed, shade=found[1], boundaries='outward', **kw)
+            ax.set_title(self._block_title(), fontsize=9)
+            return
         turn = self._crossing_wires and not self.plain and \
             all(self.program.stage(s).kind == 'permutation' for s in block.stages)
         if cut and not turn:
@@ -688,7 +793,8 @@ def view_levels_3d(program: 'QProgram', level: int | None = None, index: int = 0
     (:func:`~zxqec.spacetime.level_layout_3d`). On the right a block cut out
     of the program (*plain diagram*, or a block without a rewrite) is drawn in 3D
     too; a rewritten block has no place in space-time and is PyZX's drawing, as
-    in :func:`view_levels`, with spiders to drag. The slider, block buttons,
+    in :func:`view_levels`, with spiders to drag. *Auto topology* is drawn in 3D,
+    and turned with the mouse. The slider, block buttons,
     arrow keys, *spread out block* and *reset positions* work as there.
     ``block_3d=True`` draws a rewritten block in 3D too, laid out as in the
     middle picture (:func:`~zxqec.spacetime.draw_block_3d`); there is then

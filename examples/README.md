@@ -121,7 +121,8 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   the runs, `--log FILE`. All 1024 are equal.
 - [DecompilationFlow.ipynb](DecompilationFlow.ipynb) — L. Yeh's decompilation flow chart (Section 5 of the paper),
   box by box: a Clifford gate read as its tableau and isometry AP normal form (fold-transversal H, with the Pauli
-  frame as a formula in the results); a block that measures read from the AP form of its Choi state; transversal
+  frame as a formula in the results); a block that measures read from the AP form of its Choi state; a round
+  of checks in its projector normal form (`projector_normal_form`), the same for both orders of measuring; transversal
   T on the [[15,1,3]] code split into a Clifford part and one phase effect (`clifford_part`); and a test that the
   chart's way and the matrix way give the same answers on every block of four programs (`with_route`, `named_by`).
 - [StabilizerCodes.ipynb](StabilizerCodes.ipynb) — the three questions for codes that are not CSS. The
@@ -144,6 +145,8 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   their shapes with `check_diagram`: a triangle and a cube, then a tetrahedron), the identity in every run, and
   circuit distance 2 as written (one fault in a gauge measurement reaches two data qubits; a second one on a waiting
   data qubit completes a logical Z), and 3 with the cube state checked and a flag qubit in each gauge measurement.
+  Then the way back to the Steane code (X on the three faces, Z corrections): the identity over the whole trip,
+  circuit distance 3 with flags both ways, and the two changes of code found by Proposition 3.1 (`check_borders`).
 - [GateTeleportation.ipynb](GateTeleportation.ipynb) — a logical CX between the two logical qubits of one block
   of the 2×2 toric code [[8,2,2]], by gate teleportation through a second block (L. Yeh's thesis, Eq. (6.42)):
   teleport c into the ancilla, swap c and t there (a reordering of the qubits, `add_permutation`), a
@@ -268,7 +271,7 @@ interactive views are still there: PyZX's `zx.draw`, `draw_web` and `draw_progra
   its rewrite; drag a spider to pull overlapping labels apart, or *spread out block* for PyZX's
   force-directed layout; `--3d` draws the program and the level in 3D (`view_levels_3d`; the spiders
   of a rewritten block laid out between the ends of its wires), to be turned with the mouse
-  (`python examples/interactive_levels.py [--cultivation] [--3d] [--save FILE]`).
+  (`python examples/interactive_levels.py [--cultivation | --code-switching] [--3d] [--save FILE]`).
 - [interactive_shor_levels.py](interactive_shor_levels.py) — the same window on Shor's code levelled up
   twice ([ShorCodeConcatenated.ipynb](ShorCodeConcatenated.ipynb)): level 1 the encoder, the error and the
   inner round rewritten by `'gpf'`, level 2 everything; for Z4, Shor's encoder with a pi on one check,
