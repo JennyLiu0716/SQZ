@@ -258,6 +258,78 @@ def _fed_forward(s: int, g: Any) -> tuple[str, tuple[str, ...]]:
     raise NotCliffordError("stage {}: {} is a correction Stim cannot express ({})".format(s, g, why))
 
 
+def _schedule(program: QProgram, gates: Sequence[Any]) -> tuple[list[tuple[int, int, int, Any]], int]:
+    """The ticks of one stage's gates, as the noise of :func:`circuit_distance` places them.
+
+    Returns ``[(index, start, end, gate)]`` (the gate runs in ticks ``start .. end - 1``) and the
+    length of the stage. Consecutive gates with the same ``layer`` and no qubit in common start
+    together; every other gate starts when the gates before it have ended. A ``SWAP`` takes three
+    ticks (three CNOTs), any other gate its duration in ``program.gate_durations``, at least one.
+    :func:`~zxqec.qprogram.program_noise` uses the same ticks.
+    """
+    from pyzx.spacetime import used_qubits
+    from pyzx.spacetime.scheduling import gate_duration
+    from .program import _ConditionalRotation, _gadget_form
+
+    durations = dict(program.gate_durations)
+    durations[_ConditionalRotation] = durations.get(
+        _ConditionalRotation, durations.get('ConditionalGate', 0)
+    )
+    scheduled: list[tuple[int, int, int, Any]] = []
+    tick = 0
+    index = 0
+    while index < len(gates):
+        end_index = index + 1
+        layer = getattr(gates[index], 'layer', None)
+        if layer is not None:
+            while (end_index < len(gates)
+                   and getattr(gates[end_index], 'layer', None) == layer):
+                end_index += 1
+        members = list(enumerate(gates[index:end_index], start=index))
+        member_qubits = [
+            q for _, gate in members for q in used_qubits(gate)
+        ]
+        if len(member_qubits) != len(set(member_qubits)):
+            members = [(index, gates[index])]
+            end_index = index + 1
+        durations_in_tick = []
+        for member_index, gate in members:
+            duration = (3 if type(gate).__name__ == 'SWAP' else
+                        max(gate_duration(_gadget_form(gate), durations), 1))
+            durations_in_tick.append(duration)
+            scheduled.append((
+                member_index, tick, tick + duration, gate
+            ))
+        tick += max(durations_in_tick)
+        index = end_index
+    return scheduled, max((end for _, _, end, _ in scheduled), default=0)
+
+
+def _live_at_cut(program: QProgram, first: int) -> set[int]:
+    """The qubits that hold a state at the start of stage ``first``: they wait, and get noise, when no gate acts.
+
+    Every qubit at the start, except those prepared when first used; a reset or the preparation of
+    such a qubit makes it live again, a measurement or post-selection ends it.
+    """
+    live = set(range(program.qubits))
+    if program._prepare_when_used:
+        live -= set(program._initial_states)
+    for stage in program.stages[:first]:
+        if stage.kind != 'circuit':
+            continue
+        for q in range(program.qubits):
+            if (program._prepare_when_used and q in program._initial_states
+                    and program._first_use(q) == stage.index):
+                live.add(q)
+        for gate in stage.circuit.gates:
+            name = type(gate).__name__
+            if name == 'Reset':
+                live.add(gate.target)
+            elif name in ('Measurement', 'PostSelect'):
+                live.discard(gate.target)
+    return live
+
+
 def _stage_lines(program: QProgram, first: int, last: int, kind: str, p: float,
                  keep: tuple[str, ...] = ()) -> list[tuple[int, Any]]:
     """(stage, line) for stages first..last with gate, idle and readout noise.
@@ -266,8 +338,6 @@ def _stage_lines(program: QProgram, first: int, last: int, kind: str, p: float,
     only read back by zxqec, never given to Stim.
     """
     from pyzx.spacetime import used_qubits
-    from pyzx.spacetime.scheduling import gate_duration
-    from .program import _ConditionalRotation, _gadget_form
 
     out: list[Any] = []
     where: list[int] = []
@@ -278,27 +348,8 @@ def _stage_lines(program: QProgram, first: int, last: int, kind: str, p: float,
         else:
             out.append('{}_ERROR({}) {}'.format(kind, p, q))
 
-    def live_at_cut() -> set[int]:
-        live = set(range(program.qubits))
-        if program._prepare_when_used:
-            live -= set(program._initial_states)
-        for stage in program.stages[:first]:
-            if stage.kind != 'circuit':
-                continue
-            for q in range(program.qubits):
-                if (program._prepare_when_used and q in program._initial_states
-                        and program._first_use(q) == stage.index):
-                    live.add(q)
-            for gate in stage.circuit.gates:
-                name = type(gate).__name__
-                if name == 'Reset':
-                    live.add(gate.target)
-                elif name in ('Measurement', 'PostSelect'):
-                    live.discard(gate.target)
-        return live
-
     program.graph()
-    live = live_at_cut()
+    live = _live_at_cut(program, first)
     for s in range(first, last + 1):
         stage = program.stages[s]
         if stage.kind == 'permutation':
@@ -315,38 +366,7 @@ def _stage_lines(program: QProgram, first: int, last: int, kind: str, p: float,
                     and program._first_use(q) == s):
                 live.add(q)
 
-        durations = dict(program.gate_durations)
-        durations[_ConditionalRotation] = durations.get(
-            _ConditionalRotation, durations.get('ConditionalGate', 0)
-        )
-        scheduled: list[tuple[int, int, int, Any]] = []
-        tick = 0
-        index = 0
-        while index < len(gates):
-            end_index = index + 1
-            layer = getattr(gates[index], 'layer', None)
-            if layer is not None:
-                while (end_index < len(gates)
-                       and getattr(gates[end_index], 'layer', None) == layer):
-                    end_index += 1
-            members = list(enumerate(gates[index:end_index], start=index))
-            member_qubits = [
-                q for _, gate in members for q in used_qubits(gate)
-            ]
-            if len(member_qubits) != len(set(member_qubits)):
-                members = [(index, gates[index])]
-                end_index = index + 1
-            durations_in_tick = []
-            for member_index, gate in members:
-                duration = (3 if type(gate).__name__ == 'SWAP' else
-                            max(gate_duration(_gadget_form(gate), durations), 1))
-                durations_in_tick.append(duration)
-                scheduled.append((
-                    member_index, tick, tick + duration, gate
-                ))
-            tick += max(durations_in_tick)
-            index = end_index
-        stage_duration = max((end for _, _, end, _ in scheduled), default=0)
+        scheduled, stage_duration = _schedule(program, gates)
 
         for tick in range(stage_duration):
             active = {

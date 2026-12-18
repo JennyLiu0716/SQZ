@@ -53,6 +53,16 @@ def _t_check():
     return p
 
 
+def _measured_reused():
+    # a measured qubit used again without a reset: an X before the measurement flips the result and stays on the
+    # qubit, so it reaches the next measurement too (in the diagram a measurement copies the qubit). Qubit 1 ends
+    # with a measurement, as PyZX expects of a measured qubit: it ends such a wire at its last spider
+    p = QProgram(3, bits=3, initial_states={0: '0', 1: '0', 2: '0'})
+    p.add_circuit(_circuit(3, 3, [HAD(0), CNOT(0, 1), Measurement(1, 0), CNOT(1, 2), Measurement(1, 2), CNOT(0, 2),
+                                  Measurement(2, 1)]), name='measure, then use again')
+    return p
+
+
 def _reset_live():
     # a helper prepared, used, and reset again without being measured: the reset throws its old value away
     p = QProgram(2, bits=1, initial_states={1: '0'})
@@ -91,9 +101,9 @@ def test_a_bit_flip_code_does_not_see_a_phase_flip():
 
 
 @pytest.mark.parametrize('build, final_check', [(_repetition, True), (_repetition, False), (_t_program, False),
-                                                (_t_check, False), (_reset_live, False)],
+                                                (_t_check, False), (_reset_live, False), (_measured_reused, False)],
                          ids=['repetition, final check', 'repetition', 'T injection', 'T and T^dag checked',
-                              'a reset of a qubit that was not measured'])
+                              'a reset of a qubit that was not measured', 'a measured qubit used again'])
 def test_every_single_error_and_pair_agrees_with_the_direct_way(build, final_check):
     # (the T program measures its data qubit at the end, so its output is in no code to check)
     p = build()
@@ -239,6 +249,50 @@ def test_a_pattern_in_words():
     assert ef.describe({}) == 'no errors'
 
 
+@pytest.mark.parametrize('build, final_check, stages', [(_repetition, True, None), (_repetition, True, [1, 2]),
+                                                        (_t_program, False, None), (_measured_reused, False, None)],
+                         ids=['repetition', 'repetition from stage 1', 'T injection', 'a measured qubit used again'])
+def test_start_places_are_before_the_first_gate(build, final_check, stages):
+    # starts=True adds one place per qubit after the others, which stay as they were; an error there is one before
+    # the qubit's first gate (in the first noisy stage or later), and agrees with the direct way
+    p = build()
+    plain = error_formulas(p, final_check=final_check, stages=stages)
+    ef = error_formulas(p, final_check=final_check, stages=stages, starts=True)
+    assert ef.places[:len(plain.places)] == plain.places
+    starts = ef.places[len(plain.places):]
+    assert [(pl.name, pl.qubit, pl.gate) for pl in starts] == [('start', q, -1 - q) for q in range(p.qubits)]
+    assert {pl.stage for pl in starts} == {min(stages or [0])}
+    for pl in starts:
+        for letter in 'XYZ':
+            assert ef.classify({pl.index: letter}) == ef.classify_directly({pl.index: letter}), (pl, letter)
+    assert ef.describe({starts[0].index: 'X'}) == 'X on qubit 0 before its first gate (from stage {})'.format(
+        starts[0].stage)
+    first = next(j for j, g in enumerate(p.stages[starts[1].stage].circuit.gates) if 1 in faults_module._qubits_of(g))
+    gates = ef.program_with({starts[1].index: 'Z'}).stages[starts[1].stage].circuit.gates
+    assert gates[first].name == 'Z' and gates[first].target == 1                     # put in before that gate
+
+
+def test_an_x_before_a_measurement_stays_on_the_qubit():
+    # x0 (after the H) and x2 (on qubit 1 before its first measurement) flip c[0] and stay on qubit 1, so they also
+    # flip its second result c[2]; x0 reaches c[1] twice (through qubits 0 and 1) and cancels. With the switches
+    # dropped at the measurement, c[2] would be {x3} and c[1] would hold x0
+    ef = error_formulas(_measured_reused(), final_check=False)
+    assert ef.flips == {'c[0]': {'x0', 'x2'}, 'c[2]': {'x0', 'x2', 'x3'}, 'c[1]': {'x1', 'x2', 'x4', 'x6'}}
+
+
+def test_a_start_place_on_an_output_no_gate_touches():
+    # qubit 0 goes straight from input to output: an error at its start place is put in at the end
+    p = QProgram(2, bits=1, initial_states={1: '0'})
+    p.add_circuit(_circuit(2, 1, [HAD(1), Measurement(1, 0)]), name='s')
+    ef = error_formulas(p, starts=True)
+    start = {pl.qubit: pl.index for pl in ef.places if pl.name == 'start'}
+    for q, verdict in ((0, 'wrong'), (1, 'harmless')):
+        for letter in 'XYZ':
+            assert ef.classify({start[q]: letter}) == ef.classify_directly({start[q]: letter}) == verdict
+    assert [(st.name, [str(g) for g in st.circuit.gates]) for st in ef.program_with({start[0]: 'X'}).stages][-1] == (
+        'output frame', ['NOT(0)'])
+
+
 def test_errors_in_some_stages_only():
     p = _repetition()
     ef = error_formulas(p, stages=[2])                            # the encoder and round 1 are perfect
@@ -274,8 +328,9 @@ def test_pauli_errors_sums_over_what_a_reset_throws_away():
     assert pauli_errors(p, 0, [1], 'X').counts[1] == (1, 0, 1, 0)      # (patterns, caught, harmless, wrong)
 
 
-@pytest.mark.parametrize('build, final_check', [(_repetition, True), (_t_check, False), (_t_program, False)],
-                         ids=['repetition', 'T and T^dag checked', 'T injection'])
+@pytest.mark.parametrize('build, final_check', [(_repetition, True), (_t_check, False), (_t_program, False),
+                                                (_measured_reused, False)],
+                         ids=['repetition', 'T and T^dag checked', 'T injection', 'a measured qubit used again'])
 def test_the_switched_program_is_the_pushed_diagram(build, final_check):
     # for random values of the switches (and every value of the results), the program with the switches in it is
     # the diagram with the switches pushed to the end; a T flip variable keeps its name, set to its formula

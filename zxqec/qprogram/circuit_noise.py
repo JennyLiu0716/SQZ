@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Circuit-level noise of a Stim file, on top of :func:`~zxqec.qprogram.error_formulas`.
+"""Circuit-level noise of a program or of a Stim file, on top of :func:`~zxqec.qprogram.error_formulas`.
+
+:func:`program_noise` places the noise on any program that :func:`~zxqec.qprogram.error_formulas`
+reads, with the time steps and rules of :func:`~zxqec.qprogram.circuit_distance`; no file is
+needed. :func:`circuit_noise` reads the noise lines of a circuit file instead, as the published
+cultivation circuits write them, and :func:`uniform_noise` writes such lines into a file.
 
 :func:`~zxqec.qprogram.error_formulas` puts a switch after every gate and reset. Published
 circuits use *uniform circuit noise* (Gidney, Shutty and Jones, arXiv:2409.17595), which
@@ -56,7 +61,7 @@ from typing import Any
 from .faults import ErrorFormulas
 from .stim_text import Instruction, StimCircuit, _gates, parse_stim
 
-__all__ = ['NoiseLocation', 'CircuitNoise', 'circuit_noise', 'uniform_noise']
+__all__ = ['NoiseLocation', 'CircuitNoise', 'circuit_noise', 'program_noise', 'uniform_noise']
 
 _KINDS = ('gate', 'idle', 'reset', 'measurement')
 _LETTERS = {'DEPOLARIZE1': 'XYZ', 'X_ERROR': 'X', 'Y_ERROR': 'Y', 'Z_ERROR': 'Z'}
@@ -81,7 +86,8 @@ class NoiseLocation:
 
 @dataclass
 class CircuitNoise:
-    """The noise of a circuit file, as faults of its :class:`ErrorFormulas`."""
+    """The noise of a program (:func:`program_noise`) or of a circuit file (:func:`circuit_noise`), as faults of
+    its :class:`ErrorFormulas`."""
     formulas: ErrorFormulas
     locations: list[NoiseLocation]
     _masks: list[list[int]] = field(default_factory=list, repr=False)
@@ -399,6 +405,134 @@ def circuit_noise(formulas: ErrorFormulas, circuit: str | StimCircuit) -> Circui
     while done < len(circ.instructions):
         flips(done)
         done += 1
+    return CircuitNoise(formulas, out)
+
+
+def program_noise(program: Any, p: float, first: int = 0, last: int | None = None, *, preparations: bool = True,
+                  final_check: bool = True, code_out: Any = None) -> CircuitNoise:
+    """Circuit-level noise of strength ``p`` on stages ``first`` .. ``last`` of ``program``, without a circuit file.
+
+    The noise sits on the time steps that :func:`~zxqec.qprogram.circuit_distance` uses: gates
+    with the same ``layer`` run together, every other gate in a step of its own (``SWAP`` and
+    gates with a duration take more). The rules are its ``'full'`` noise too:
+
+    ========================  =================================================================
+    after a two-qubit gate    one of the 15 two-qubit Paulis, ``p/15`` each
+    after a one-qubit gate    ``X``, ``Y`` or ``Z``, ``p/3`` each; also after ``T`` and after a fed-forward Pauli
+    on a waiting qubit        ``X``, ``Y`` or ``Z``, ``p/3`` each, in every step it waits
+    after a reset             ``X``
+    before a measurement      ``X``: the result is flipped, and so is the qubit if it is used again
+    at a preparation          ``X`` for ``|0>``, ``Z`` for ``|+>``
+    ========================  =================================================================
+
+    A qubit waits when it holds a state and no gate acts on it: from the start (or from its
+    preparation, for a program that prepares qubits when first used) until it is measured, and
+    again after a reset. :func:`~zxqec.qprogram.circuit_distance` prepares qubits without errors,
+    never has a ``T`` and stops at ``last``, where this function runs the later stages without
+    errors. With ``preparations=False`` and ``last`` the program's last stage, the two put the same
+    errors on a program without ``T``, so they give the same fault distance.
+
+    Each error is put on a place of :func:`~zxqec.qprogram.error_formulas` (called here with
+    ``starts=True``, ``final_check`` and ``code_out``): an error on a waiting qubit acts like the
+    same error right after the gate before it, or at its start place before its first gate. An
+    error on a qubit that is reset next, or that no gate uses again and is not an output, does
+    nothing (``faults == ()``). The stages outside ``first`` .. ``last`` are perfect. Programs that
+    :func:`~zxqec.qprogram.error_formulas` refuses (for example with a post-selection) are refused.
+    """
+    from pyzx.spacetime import used_qubits
+
+    from .distance import _live_at_cut, _schedule
+    from .faults import _qubits_of, error_formulas
+
+    last = program.num_stages - 1 if last is None else last
+    if not 0 <= first <= last < program.num_stages:
+        raise ValueError("program_noise: the program has stages 0 to {}, not {} to {}".format(
+            program.num_stages - 1, first, last))
+    formulas = error_formulas(program, final_check, code_out, stages=range(first, last + 1), starts=True)
+    place = {(pl.stage, pl.gate, pl.qubit): pl.index for pl in formulas.places if pl.name != 'start'}
+    outputs = set(formulas.frame)
+    later: dict[int, list[Any]] = defaultdict(list)         # qubit -> the gates on it from stage first on, in order
+    for st in program.stages[first:]:
+        if st.kind == 'circuit':
+            for g in st.circuit.gates:
+                for q in _qubits_of(g):
+                    later[q].append(g)
+    done: dict[int, int] = defaultdict(int)                 # qubit -> how many of them have ended
+    spot: dict[int, int | None] = {pl.qubit: pl.index for pl in formulas.places if pl.name == 'start'}
+    out: list[NoiseLocation] = []
+
+    def acts(q: int) -> bool:
+        """Whether a Pauli on ``q`` now can do something: a gate other than a reset uses it next, or it is an output."""
+        rest = later[q][done[q]:]
+        return type(rest[0]).__name__ != 'Reset' if rest else q in outputs
+
+    def add(channel: str, kind: str, qubits: tuple[int, ...], letters: tuple[str, ...],
+            faults: list[dict[int, str]], where: str) -> None:
+        out.append(NoiseLocation(len(out), channel, kind, qubits, p, letters, tuple(faults), where))
+
+    def one(channel: str, kind: str, q: int, letters: str, where: str) -> None:
+        at = spot[q]
+        if at is None:
+            raise NotImplementedError("program_noise: an error on qubit {} {}, after its measurement and before "
+                                      "its next gate".format(q, where))
+        add(channel, kind, (q,), tuple(letters), [{at: w} for w in letters] if acts(q) else [], where)
+
+    if preparations:
+        for q, state in sorted(program._initial_states.items()):
+            use = program._first_use(q) if program._prepare_when_used else 0
+            if use is not None and first <= use <= last:
+                one('X_ERROR' if state == '0' else 'Z_ERROR', 'reset', q, 'X' if state == '0' else 'Z',
+                    'preparation of qubit {} in |{}>'.format(q, state))
+    program.graph()                                          # the ticks of permutation stages
+    live = _live_at_cut(program, first)
+    for s in range(first, last + 1):
+        stage = program.stages[s]
+        if stage.kind == 'permutation':
+            ticks = 0 if stage.ticks is None else stage.ticks[1] - stage.ticks[0] + 1
+            for _ in range(ticks):
+                for q in sorted(live):
+                    one('DEPOLARIZE1', 'idle', q, 'XYZ', 'waiting during permutation stage {}'.format(s))
+            continue
+        for q in range(program.qubits):
+            if program._prepare_when_used and q in program._initial_states and program._first_use(q) == s:
+                live.add(q)
+        scheduled, length = _schedule(program, list(stage.circuit.gates))
+        for tick in range(length):
+            active = {q for _j, a, b, g in scheduled if a <= tick < b for q in used_qubits(g)}
+            busy: set[int] = set()
+            for j, _a, b, g in scheduled:
+                if b - 1 != tick:
+                    continue
+                name, qs = type(g).__name__, _qubits_of(g)
+                busy |= set(qs)
+                if name == 'Measurement':
+                    q = g.target
+                    if spot[q] is None:
+                        raise NotImplementedError("program_noise: qubit {} is measured twice with no gate in "
+                                                  "between".format(q))
+                    add('M', 'measurement', (q,), ('flip',), [{spot[q]: 'X'}], 'stage {}: {}'.format(s, g))
+                    live.discard(q)
+                    spot[q] = None
+                    done[q] += 1
+                    continue
+                for q in qs:
+                    spot[q] = place[s, j, q]
+                    done[q] += 1
+                where = 'stage {}: {}'.format(s, g)
+                if len(qs) == 2:
+                    pairs = [(x, y) for x in 'IXYZ' for y in 'IXYZ' if x + y != 'II']
+                    a, b2 = (place[s, j, q] for q in qs)
+                    add('DEPOLARIZE2', 'gate', tuple(qs), tuple(x + y for x, y in pairs),
+                        [{pl: w for pl, w in ((a, x), (b2, y)) if w != 'I'} for x, y in pairs], where)
+                elif len(qs) == 1 and name == 'Reset':
+                    live.add(qs[0])
+                    one('X_ERROR', 'reset', qs[0], 'X', where)
+                elif len(qs) == 1:
+                    one('DEPOLARIZE1', 'gate', qs[0], 'XYZ', where)
+                else:
+                    raise NotImplementedError("program_noise: no noise rule for {}".format(g))
+            for q in sorted(live - active - busy):
+                one('DEPOLARIZE1', 'idle', q, 'XYZ', 'stage {}, step {}: waiting'.format(s, tick))
     return CircuitNoise(formulas, out)
 
 

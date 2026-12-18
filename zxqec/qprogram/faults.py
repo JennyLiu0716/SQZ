@@ -24,8 +24,10 @@ reducing a diagram per error:
   Hadamard swaps its X and Z parts, a CNOT copies X from control to target and
   Z from target to control, an ``S`` adds its X part to its Z part;
 * at a measurement, the X part of what arrives flips the result
-  (:attr:`ErrorFormulas.flips`, the parity of the switches that reach it), and the
-  qubit's switches end there, as at a reset;
+  (:attr:`ErrorFormulas.flips`, the parity of the switches that reach it). The
+  switches go on: in the diagram a measurement copies the qubit (a Z spider), so
+  an X before it is also an X after it, on a qubit that is used again. A reset ends
+  them, and so does the end of a measured qubit, which is not an output;
 * at a ``T`` (or ``T^dag``), an X part that arrives passes through and turns the
   gate into its adjoint, ``T^dag = S^dag T``; the gate gets a *flip variable*
   ``f<i>`` (:attr:`ErrorFormulas.t_flips`), whose value is the parity of those
@@ -62,7 +64,9 @@ wrong (the fault distance, by trying all patterns up to a weight), and
 what happens, by evaluating the formulas rather than simulating a state. A
 *fault* is a Pauli error after one gate on the qubits it acts on, as in the
 usual circuit noise (15 kinds after a CNOT), or, with ``per='place'``, on one
-of them (:meth:`ErrorFormulas.single_faults`).
+of them (:meth:`ErrorFormulas.single_faults`). With ``starts=True`` every qubit also
+has a place *before* its first gate, for an error on a qubit as it is prepared or
+while it waits to be used (:func:`~zxqec.qprogram.program_noise` needs them).
 :meth:`ErrorFormulas.classify_directly` decides a pattern the slow way, with the
 error gates in the program, to check the formulas.
 
@@ -95,7 +99,11 @@ _PAULIS = ('X', 'Y', 'Z')
 
 @dataclass(frozen=True)
 class Place:
-    """A place where an error can happen: right after gate ``gate`` of stage ``stage``, on ``qubit``."""
+    """A place where an error can happen: right after gate ``gate`` of stage ``stage``, on ``qubit``.
+
+    A *start* place (``name == 'start'``, :func:`error_formulas` with ``starts=True``) is on ``qubit``
+    before its first gate in stage ``stage`` or later; its ``gate`` is ``-1 - qubit``.
+    """
     index: int
     stage: int
     gate: int
@@ -255,7 +263,9 @@ class ErrorFormulas:
             names[place.stage, place.gate] = place.name
         if not by_gate:
             return 'no errors'
-        return '; '.join('{} after the {} (stage {}, gate {})'.format(', '.join(what), names[key], *key)
+        return '; '.join(('{} before its first gate (from stage {})'.format(', '.join(what), key[0])
+                          if names[key] == 'start' else
+                          '{} after the {} (stage {}, gate {})'.format(', '.join(what), names[key], *key))
                          for key, what in sorted(by_gate.items()))
 
     # -- verdicts ----------------------------------------------------------------------
@@ -385,12 +395,13 @@ class ErrorFormulas:
         ``x<k>`` (:class:`ParityControlled`), so that its diagram is the noisy program for every value of the
         switches. :meth:`pushed_graph` is the same map with the switches moved to the results and the outputs."""
         at = self._places_at()
+        gates = {place.index: [ParityControlled('Z', place.qubit, [place.z]),
+                               ParityControlled('X', place.qubit, [place.x])] for place in self.places}
 
         def extra(stage: int, j: int, g: Any) -> list[Any]:
-            return [h for place in at.get((stage, j), [])
-                    for h in (ParityControlled('Z', place.qubit, [place.z]),
-                              ParityControlled('X', place.qubit, [place.x]))]
-        return _copy(self.program, extra)
+            return [h for place in at.get((stage, j), []) for h in gates[place.index]]
+        before, final = self._at_starts(gates)
+        return _copy(self.program, extra, final, before)
 
     def pushed_graph(self, frame: bool = True) -> Any:
         """The diagram of :meth:`switched_program` with every switch pushed to the end.
@@ -433,7 +444,26 @@ class ErrorFormulas:
         for k, letter in sorted(errors.items()):
             place = self.places[k]
             at.setdefault((place.stage, place.gate), []).extend(gate(place.qubit) for gate in gates[letter])
-        return _copy(self.program, lambda stage, j, g: at.get((stage, j), []))
+        starts = {k: [gate(self.places[k].qubit) for gate in gates[letter]] for k, letter in errors.items()}
+        before, final = self._at_starts(starts)
+        return _copy(self.program, lambda stage, j, g: at.get((stage, j), []), final, before)
+
+    def _at_starts(self, gates: dict[int, list[Any]]) -> tuple[Callable[[int, int, Any], list[Any]], list[Any]]:
+        """Where the gates of start places go: before the qubit's first gate (``before``), or at the end (``final``)
+        for a qubit that no gate uses from the start place on and that is an output; else nowhere (it does nothing)."""
+        first: dict[tuple[int, int], list[Any]] = {}
+        final: list[Any] = []
+        for k, gs in gates.items():
+            place = self.places[k]
+            if place.name != 'start':
+                continue
+            at = next(((st.index, j) for st in self.program.stages[place.stage:] if st.kind == 'circuit'
+                       for j, g in enumerate(st.circuit.gates) if place.qubit in _qubits_of(g)), None)
+            if at is not None:
+                first.setdefault(at, []).extend(gs)
+            elif place.qubit in self.frame:
+                final.extend(gs)
+        return (lambda stage, j, g: first.get((stage, j), [])), final
 
     def _places_at(self) -> dict[tuple[int, int], list[Place]]:
         at: dict[tuple[int, int], list[Place]] = {}
@@ -967,8 +997,9 @@ def _substitute(p: Any, values: dict[str, Any]) -> Any:
 
 
 def _copy(program: QProgram, extra: Callable[[int, int, Any], list[Any]],
-          final: list[Any] | None = None) -> QProgram:
-    """A copy of ``program`` with the gates ``extra(stage, index, gate)`` after each gate, and ``final`` at the end."""
+          final: list[Any] | None = None, before: Callable[[int, int, Any], list[Any]] | None = None) -> QProgram:
+    """A copy of ``program`` with the gates ``extra(stage, index, gate)`` after each gate, ``before(stage, index,
+    gate)`` before it, and ``final`` at the end."""
     stages = program.stages
     initial = list(stages[0].mapping) if stages else list(range(program.qubits))
     if stages and stages[0].kind == 'permutation':
@@ -986,6 +1017,8 @@ def _copy(program: QProgram, extra: Callable[[int, int, Any], list[Any]],
             continue
         c = Circuit(program.qubits, bit_amount=program.bits)
         for j, g in enumerate(st.circuit.gates):
+            for h in (before(st.index, j, g) if before is not None else []):
+                c.add_gate(h)
             c.add_gate(g)
             for h in extra(st.index, j, g):
                 c.add_gate(h)
@@ -1019,7 +1052,7 @@ def _qubits_of(g: Any) -> list[int]:
 
 
 def error_formulas(program: QProgram, final_check: bool = True, code_out: Any = None,
-                   stages: Iterable[int] | None = None) -> ErrorFormulas:
+                   stages: Iterable[int] | None = None, starts: bool = False) -> ErrorFormulas:
     """The switches of a Pauli error after every gate of ``program``, pushed to the results and outputs.
 
     With ``final_check`` (the default), the output is checked at the end by a perfect
@@ -1044,6 +1077,11 @@ def error_formulas(program: QProgram, final_check: bool = True, code_out: Any = 
     ``stages`` are the stages with errors (all of them by default); the gates of
     the other stages are perfect, as an encoder often is in a model of the checks
     that follow it.
+
+    ``starts=True`` adds a *start* place on every qubit, after the places of the gates: an
+    error there is on the qubit before its first gate in the first stage with errors (on a
+    qubit as it is prepared, or while it waits to be used). An error on a qubit that is
+    used before that stage is one right at its start.
     """
     from ..gpf import reduce_gpf
     from ..spacetime import get_logical_qubit
@@ -1058,7 +1096,16 @@ def error_formulas(program: QProgram, final_check: bool = True, code_out: Any = 
     if not noisy <= set(range(program.num_stages)):
         raise ValueError("error_formulas: the program has stages 0 to {}, not {}".format(
             program.num_stages - 1, sorted(noisy - set(range(program.num_stages)))))
+    start = min(noisy) if starts and noisy else None
+    if start is not None:                                   # start places come after the places of the gates
+        count = sum(len(_qubits_of(g)) for st in program.stages if st.kind == 'circuit' and st.index in noisy
+                    for g in st.circuit.gates if g.name != 'Measurement')
+        start_places = [Place(count + q, start, -1 - q, 'start', q) for q in range(n)]
     for st in program.stages:
+        if st.index == start:
+            for place in start_places:
+                xs[place.qubit] ^= {place.x}
+                zs[place.qubit] ^= {place.z}
         if st.kind == 'permutation':
             continue
         for j, g in enumerate(st.circuit.gates):
@@ -1085,8 +1132,7 @@ def error_formulas(program: QProgram, final_check: bool = True, code_out: Any = 
                 if result in flips:
                     raise NotImplementedError("error_formulas: the result {} is written by two measurements"
                                               .format(result))
-                flips[result] = frozenset(xs[t])
-                xs[t], zs[t] = set(), set()
+                flips[result] = frozenset(xs[t])              # the switches go on (see the module docstring)
                 continue
             elif name == 'Reset':
                 xs[t], zs[t] = set(), set()
@@ -1104,6 +1150,9 @@ def error_formulas(program: QProgram, final_check: bool = True, code_out: Any = 
                 places.append(place)
                 xs[q] ^= {place.x}
                 zs[q] ^= {place.z}
+    if start is not None:
+        assert len(places) == count, "error_formulas: the start places were numbered wrongly"
+        places.extend(start_places)
 
     graph = program.quantum_graph()
     outputs: list[int] = []

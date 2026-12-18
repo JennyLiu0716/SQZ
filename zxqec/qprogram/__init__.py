@@ -50,16 +50,17 @@
   to the results and outputs and reduced once: which detectors each error flips,
   every single error sorted the same way, the fewest wrong faults (the fault distance)
   and sampling with a probability per gate, with ``T`` gates included;
-* :func:`circuit_noise` -- the noise lines of a Stim file (gates, waiting qubits, resets and
-  measurement results, each with its probability) as faults of :func:`error_formulas`;
-  :func:`uniform_noise` adds such lines to a circuit without noise;
+* :func:`program_noise` -- circuit-level noise (gates, waiting qubits, preparations, resets and
+  measurements) placed on any program that :func:`error_formulas` reads, as faults of it;
+  :func:`circuit_noise` reads the noise lines of a Stim file instead, and :func:`uniform_noise`
+  adds such lines to a circuit without noise;
 * :func:`search_lowest_wrong` -- the fewest faults that are wrong, proposed by a solver
   (OR-Tools, optional) and decided by :meth:`ErrorFormulas.classify`, for programs where
   trying every pattern is too slow; :func:`branch_model` is what the solver is told.
 """
 
 from .borders import BlockSupports, Border, BorderReport
-from .circuit_noise import CircuitNoise, NoiseLocation, circuit_noise, uniform_noise
+from .circuit_noise import CircuitNoise, NoiseLocation, circuit_noise, program_noise, uniform_noise
 from .compare import BlockComparison, ProgramComparison, compare_programs
 from .declared import DeclaredDetector, DetectorCheck, check_detectors
 from .distance import (CircuitDistance, Fault, NotCliffordError, NotPhaseFreeError, TRemovalError, circuit_distance,
@@ -85,5 +86,5 @@ __all__ = ['QProgram', 'Stage', 'same_layer', 'Block', 'LevelManager', 'ParityCo
            'check_distance', 'split_by_gate_type', 'SplitProgram', 'GroupCheck', 'DistanceCheck',
            'PauliErrors', 'pauli_errors', 'Corrections', 'find_corrections',
            'ErrorFormulas', 'Place', 'TFlip', 'error_formulas',
-           'CircuitNoise', 'NoiseLocation', 'circuit_noise', 'uniform_noise',
+           'CircuitNoise', 'NoiseLocation', 'circuit_noise', 'program_noise', 'uniform_noise',
            'BranchModel', 'Candidate', 'SearchResult', 'SolveRecord', 'branch_model', 'search_lowest_wrong']
